@@ -1,0 +1,92 @@
+{
+  "version": "v1.0",
+  "domain": "Generic AI Agent",
+  "description": "AI Agent 通用错误分类表（Error Taxonomy）。可按业务场景自由增删分类，脚本自动加载生效，无需改代码。",
+  "domain_rules": [
+    "核对数字、日期与事实时，必须以完整 Tool 返回和上下文数据为准。",
+    "仅在存在明确、可验证的缺陷时判 has_issue=true，避免对正常措辞或合理推断过度挑剔。"
+  ],
+  "categories": [
+    {
+      "id": "CLIENT_CANCEL_OR_TIMEOUT",
+      "name": "客户端取消或超时中断",
+      "layer": "code",
+      "default_severity": "P1",
+      "remediation_target": "client_ux",
+      "definition": "请求在等待过程中超时或被客户端取消，导致无完整输出或浪费已发出的模型调用。",
+      "criteria": "明确超时/deadline 记为 P1；普通客户端 CANCEL 按耗时分级：<2s 忽略，2s~3s 记为 P2，>=3s 记为 P1。"
+    },
+    {
+      "id": "TOOL_OR_BACKEND_ERROR",
+      "name": "工具或下游服务报错",
+      "layer": "code",
+      "default_severity": "P0",
+      "remediation_target": "backend_code",
+      "definition": "Tool 执行或下游 RPC / DB Span 返回错误、超时或异常状态，导致 Agent 缺数据或降级。",
+      "criteria": "任意 TOOL 或下游 RPC Span level=ERROR（排除因客户端取消连带触发的 context canceled）。"
+    },
+    {
+      "id": "OUTPUT_OR_GUARDRAIL_DEFECT",
+      "name": "输出缺陷或护栏重复触发",
+      "layer": "both",
+      "default_severity": "P0",
+      "remediation_target": "backend_code",
+      "definition": "状态正常但输出为空、明显重复拼接拒答文案、语言与请求不符，或泄露内部系统提示词。",
+      "criteria": "请求成功但输出为空、包含重复段落、或输出语言/格式严重违背要求。"
+    },
+    {
+      "id": "TOOL_ARGS_OR_SCHEMA_MISMATCH",
+      "name": "工具选型或参数口径错误",
+      "layer": "judge",
+      "default_severity": "P0",
+      "remediation_target": "tool_schema",
+      "definition": "未按用户意图和当前时间正确构造工具参数（如日期偏移、过滤条件错），或选错了工具。",
+      "criteria": "对比用户输入、当前时间与 Tool 入参，存在明确的工具选错或参数错误。"
+    },
+    {
+      "id": "DATA_HALLUCINATION",
+      "name": "数据幻觉或事实矛盾",
+      "layer": "judge",
+      "default_severity": "P0",
+      "remediation_target": "system_prompt",
+      "definition": "最终回答中引用的关键数字、时间、实体或结论与 Tool/检索返回结果不一致，或凭空编造。",
+      "criteria": "逐项核对回答中的事实与上下文/工具原始输出，发现明确偏差或无依据编造。"
+    },
+    {
+      "id": "SYCOPHANCY_OR_CONTRADICTION",
+      "name": "逢迎用户或前后自相矛盾",
+      "layer": "judge",
+      "default_severity": "P1",
+      "remediation_target": "system_prompt",
+      "definition": "被用户反问带偏，盲目附和错误前提、无依据道歉，或同一回复内部前后逻辑自相矛盾。",
+      "criteria": "回答存在明显内部矛盾或无根据承认错误。"
+    },
+    {
+      "id": "REDUNDANT_TOOL_OR_SKILL",
+      "name": "工具或 Skill 冗余/空触发",
+      "layer": "judge",
+      "default_severity": "P2",
+      "remediation_target": "skill_prompt",
+      "definition": "加载了 Skill 或调用了额外工具，但最终回答未使用其结果，或以相同参数重复调用同一工具。",
+      "criteria": "存在空触发的 Skill/Tool 调用，或重复调用相同参数工具。"
+    },
+    {
+      "id": "HIGH_LATENCY_BOTTLENECK",
+      "name": "高延迟体验瓶颈",
+      "layer": "code",
+      "default_severity": "P2",
+      "remediation_target": "backend_code",
+      "definition": "端到端耗时超过预设阈值，影响流式交互体验。",
+      "criteria": "正常完成的请求端到端耗时 >= latency_threshold。"
+    },
+    {
+      "id": "UNKNOWN_NEW_FAILURE",
+      "name": "未知新失败模式（待更新分类表）",
+      "layer": "judge",
+      "default_severity": "P1",
+      "remediation_target": "system_prompt",
+      "definition": "存在明确质量或体验问题，但不属于以上任何已知分类；命中后用于人工复核并扩展分类表。",
+      "criteria": "确有明确缺陷且现有分类均无法准确覆盖时使用。"
+    }
+  ]
+}

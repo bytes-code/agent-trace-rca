@@ -1,0 +1,8 @@
+# Local secrets and generated reports
+.env
+.env.local
+reports/
+__pycache__/
+*.pyc
+.DS_Store
+.pytest_cache/
