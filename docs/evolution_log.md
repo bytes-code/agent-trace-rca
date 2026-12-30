@@ -1,0 +1,26 @@
+# agent-trace-rca 通用归因引擎演进日志
+
+> 本日志记录通用 AI Agent Trace 自动化归因引擎（`github.com/bytes-code/agent-trace-rca`）自身的架构演进与核心能力迭代。  
+> **核心原则**：本仓库保持 100% 业务无关、零外部依赖、零私有业务数据；具体业务项目的口径、脱敏考卷与日常报告通过 `--profile` / `--taxonomy` / `--golden` 外部挂载，实现「通用引擎持续进化 + 多业务实战反哺」。
+
+---
+
+## 演进记录
+
+### 2026-12-30 · V1.5（通用内核与业务配置彻底解耦 + 五档高价值分层抽样 + 黄金校准门禁）
+- **核心架构升级**：
+  1. **Layer 0 翻页全量体检 + 五档高价值分层抽样（0 Token）**：
+     - `LangfuseClient.fetch_all_root_observations()` 支持多根名与 cursor 翻页拉全时间窗口内全部根 Trace，解决硬截最新 N 条导致的“漏夜间对话、被单用户刷页/探活占坑”问题；
+     - `sample_high_value_roots()` 先产出无偏全量大盘 `window_overview`，自动剥离 `T4` 巡检探活流量，按 `T0 显性出事(100%) → T1 真实主动对话(优先100%, 上限50%) → T2 复杂/特色路径 → T3 (用户,入口)去重+4时段均匀基线` 分配 AI 裁判预算。
+  2. **配置驱动解耦（`--profile`）**：
+     - 新增声明式业务 Profile 机制，支持零代码配置 `root_names`、`synthetic_users/prefixes`、`context_preview_prefixes`、`domain_rules`、`output_regex_rules`（将高频确定性检测零成本前移到 Layer 1）以及 `cluster_rules`；
+     - 新增 `profile.example.json`、`golden_cases.example.json`（100% 合成脱敏示例）。
+  3. **防重报去重与防抽偏可视化**：
+     - Layer 2 裁判 Prompt 与 `merge_attribution` 双重禁止重复把 Layer 1 已捕获的高延迟/确定性硬规则再次上报为 `UNKNOWN_NEW_FAILURE` 或重复项；
+     - HTML 报告新增「高价值分层抽样漏斗与各桶独立异常率」「巡检流量独立体检栏」「共性根因聚类表」「预加载上下文摘录」与按桶一键筛选。
+  4. **通用黄金考卷校准门禁（`golden_eval.py`）**：
+     - 支持 `--layer1-only`（0 Token 秒跑）与全链路真裁判离线重放，量化输出 **TPR（防漏报）** 与 **TNR（防误报）**，任何规则/Prompt 修改必须通过门禁。
+- **验证**：`python3 -m unittest test_trace_rca.py -v` 全量通过；合成考卷与首个实战业务 Profile（10 题黄金考卷）全链路 100% 通过。
+
+### 2026-12-24 · V1.0（初始开源版本 `8349d60`）
+- 建立零依赖 Python 标准库三层漏斗初版（Langfuse v4 只读拉取 + Layer 1 确定性代码规则 + Layer 2 单 AI 轨迹裁判 + HTML/JSON 报告）。

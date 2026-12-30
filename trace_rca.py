@@ -1,17 +1,24 @@
 #!/usr/bin/env python3
 """
-agent-trace-rca: Automated Root Cause Attribution (RCA) for AI Agent Traces on Langfuse v4.
+agent-trace-rca (V1.5): Generic Automated Root Cause Attribution (RCA) for AI Agent Traces on Langfuse v4.
 
-Three-layer funnel architecture:
-  0. Ingestion: Read-only fetch of root traces and complete observation subtrees via Langfuse v4 API.
-  1. Layer 1 (Deterministic Code Rules, 0 cost): Client cancel/timeout, tool/RPC errors, empty/duplicate output,
-     duplicate tool calls, and high latency bottlenecks.
-  2. Layer 2 (Trace-Level LLM-as-a-Judge RCA): Full-context span-level root cause localization against a
-     configurable Error Taxonomy JSON, outputting first_failure_span, causal_chain, and remediation_target.
-  3. Layer 3 (Reporting): Self-contained interactive HTML report (with conversation replay, tool I/O inspection,
-     filterable full-sample table, and deep links) + structured JSON artifact.
-
-Zero external dependencies (Python 3.10+ standard library only).
+Four-stage funnel architecture (zero external dependencies, Python 3.10+ stdlib only):
+  0. Layer 0 (Full-Window Scan & Stratified High-Value Sampling, 0 Token):
+     Paginate all root observations in the target window to build an unbiased full-window overview,
+     isolate synthetic/probe traffic (e.g. prodcheck/smoke), and select the highest-value traces via a
+     tiered priority funnel:
+       T0 Explicit Hard Issues (100%) -> T1 Active User Chats (priority 100%, cap 50%)
+       -> T2 Complex/Special Paths -> T3 Deduplicated Time-Balanced Baseline.
+  1. Layer 1 (Deterministic Code Rules, 0 Token):
+     Client cancel/timeout, tool/RPC errors, empty/duplicate output, duplicate identical tool calls,
+     high latency bottlenecks, plus profile-driven declarative regex rules (zero-code domain rules).
+  2. Layer 2 (Trace-Level LLM-as-a-Judge RCA, 1 call per trace):
+     Full-context span-level root cause localization against a configurable Error Taxonomy JSON and
+     domain rules, with built-in anti-duplication against Layer 1 findings.
+  3. Layer 3 (Anti-Bias Reporting):
+     Interactive HTML report featuring unbiased full-window KPIs, per-bucket sampling funnel rates,
+     isolated synthetic probe health bar, root-cause clusters, full conversation/context/tool replay,
+     and structured JSON artifact.
 """
 
 from __future__ import annotations
@@ -33,11 +40,43 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+SCRIPT_VERSION = "V1.5"
 DEFAULT_TAXONOMY_PATH = Path(__file__).resolve().parent / "taxonomy.example.json"
 DEFAULT_ENV_PATH = Path(__file__).resolve().parent / ".env"
 DEFAULT_OUT_DIR = Path(__file__).resolve().parent / "reports"
 DEFAULT_OPENAI_BASE = "https://api.openai.com/v1"
 DEFAULT_JUDGE_MODEL = "gpt-4o-mini"
+
+DEFAULT_SYNTHETIC_EXACT = {"prodcheck", "healthcheck", "smoke", "smoketest", "eval", "canary", "qa"}
+DEFAULT_SYNTHETIC_PREFIXES = ("prodcheck", "healthcheck", "smoke_", "smoke-", "eval_", "eval-", "test_", "test-", "qa_")
+
+BUCKET_META: dict[str, dict[str, str]] = {
+    "T0_EXPLICIT_ISSUE": {
+        "label": "T0 显性出事",
+        "short": "T0 显性异常",
+        "desc": "报错、超时、>=2s 取消、空/重复输出、高延迟或命中配置硬规则（全窗口真实用户 100% 必选）",
+    },
+    "T1_USER_CHAT": {
+        "label": "T1 真实主动对话",
+        "short": "T1 主动对话",
+        "desc": "真实用户主动提问与连续多轮追问（优先 100% 必选，最易暴露语义/工具/多轮问题）",
+    },
+    "T2_COMPLEX_OR_SPECIAL": {
+        "label": "T2 复杂/特色路径",
+        "short": "T2 复杂路径",
+        "desc": "特色入口、小语种、或接近延迟阈值的偏慢请求",
+    },
+    "T3_PAGE_BASELINE": {
+        "label": "T3 常规基线抽样",
+        "short": "T3 常规基线",
+        "desc": "按 (用户, 入口/页面) 去重限额 + 全天 4 时段轮询均匀覆盖的常规基线",
+    },
+    "T4_SYNTHETIC_CHECK": {
+        "label": "T4 巡检/测试流量",
+        "short": "T4 测试流量",
+        "desc": "自动化探活/压测/巡检流量（默认不占真实用户裁判配额，仅在 0 Token 全量大盘中体检）",
+    },
+}
 
 
 def load_env_file(path: Path) -> dict[str, str]:
@@ -52,6 +91,12 @@ def load_env_file(path: Path) -> dict[str, str]:
             k, v = line.split("=", 1)
             env[k.strip()] = v.strip().strip('"').strip("'")
     return env
+
+
+def load_profile(path: Path | None) -> dict[str, Any]:
+    if not path or not path.exists():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def truncate_text(val: Any, limit: int = 800) -> str:
@@ -86,6 +131,70 @@ def format_local_time(iso_str: str | None) -> str:
         return iso_str
 
 
+def _local_period_slot(iso_str: str | None) -> int:
+    """Map ISO timestamp to 4 local 6-hour slots: 0(00-06), 1(06-12), 2(12-18), 3(18-24)."""
+    if not iso_str:
+        return 0
+    try:
+        dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00")).astimezone()
+        return dt.hour // 6
+    except Exception:
+        return 0
+
+
+def classify_traffic_type(user_id: str, session_id: str = "", profile: dict[str, Any] | None = None) -> str:
+    """Distinguish real user traffic from synthetic probes/healthchecks."""
+    prof = profile or {}
+    exact = {s.lower() for s in prof.get("synthetic_users", [])} | DEFAULT_SYNTHETIC_EXACT
+    prefixes = tuple(s.lower() for s in prof.get("synthetic_prefixes", [])) + DEFAULT_SYNTHETIC_PREFIXES
+    uid = (user_id or "").strip().lower()
+    sid = (session_id or "").strip().lower()
+    if uid in exact or (uid and uid.startswith(prefixes)):
+        return "synthetic_check"
+    if sid and sid.startswith(prefixes):
+        return "synthetic_check"
+    return "real_user"
+
+
+def eval_declarative_regex_rules(final_out: str, profile: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Run profile-configured zero-cost Layer 1 regex rules on final output."""
+    if not final_out:
+        return []
+    rules = (profile or {}).get("output_regex_rules") or []
+    findings: list[dict[str, Any]] = []
+    for rule in rules:
+        req_sub = rule.get("require_substring")
+        if req_sub and req_sub not in final_out:
+            continue
+        flags = re.IGNORECASE if rule.get("ignore_case", True) else 0
+        excl_pat = re.compile(rule["exclude_before_regex"], flags) if rule.get("exclude_before_regex") else None
+        hits: list[str] = []
+        for pat_str in rule.get("patterns") or []:
+            pat = re.compile(pat_str, flags)
+            for m in pat.finditer(final_out):
+                if excl_pat:
+                    prefix_ctx = final_out[max(0, m.start() - 20): m.start()]
+                    if excl_pat.search(prefix_ctx):
+                        continue
+                txt = m.group(0).replace("**", "").strip().strip("*").strip()
+                if txt and txt not in hits:
+                    hits.append(txt)
+        if hits:
+            tpl = rule.get("causal_template") or "命中确定性规则 {rule_id}：{hits}"
+            findings.append({
+                "rule_id": rule.get("id") or "custom_regex",
+                "category": rule.get("category") or "DATA_HALLUCINATION",
+                "severity": rule.get("severity") or "P2",
+                "first_failure_span_id": "root",
+                "first_failure_span_name": rule.get("span_name") or "answer_llm",
+                "causal_chain": tpl.format(rule_id=rule.get("id", ""), hits="、".join(hits[:4])),
+                "remediation_target": rule.get("remediation_target") or "system_prompt",
+                "actionable_fix": rule.get("actionable_fix") or "",
+                "dedup_judge_keywords": rule.get("dedup_judge_keywords") or [],
+            })
+    return findings
+
+
 class LangfuseClient:
     def __init__(self, base_url: str, public_key: str, secret_key: str, timeout: int = 30):
         self.base_url = base_url.rstrip("/")
@@ -93,26 +202,64 @@ class LangfuseClient:
         self.headers = {"Authorization": f"Basic {token}"}
         self.timeout = timeout
 
-    def query_observations(self, params: dict[str, Any]) -> list[dict[str, Any]]:
+    def query_observations_page(self, params: dict[str, Any]) -> tuple[list[dict[str, Any]], str | None]:
         clean_params = {k: v for k, v in params.items() if v is not None and v != ""}
         qs = urllib.parse.urlencode(clean_params)
         url = f"{self.base_url}/api/public/v2/observations?{qs}"
         req = urllib.request.Request(url, headers=self.headers)
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-            return data.get("data", [])
+            meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+            cursor = meta.get("cursor")
+            return data.get("data", []), (str(cursor) if cursor else None)
+
+    def query_observations(self, params: dict[str, Any]) -> list[dict[str, Any]]:
+        rows, _ = self.query_observations_page(params)
+        return rows
+
+    def fetch_all_root_observations(
+        self,
+        env_name: str,
+        root_names: list[str],
+        since_iso: str,
+        max_scan: int = 600,
+    ) -> list[dict[str, Any]]:
+        """Paginate all root observations in window across one or more root names."""
+        names = [n.strip() for n in root_names if n and n.strip()] or [""]
+        by_trace: dict[str, dict[str, Any]] = {}
+        page_size = 100
+        for name in names:
+            cursor: str | None = None
+            fetched = 0
+            while fetched < max_scan:
+                params: dict[str, Any] = {
+                    "fromStartTime": since_iso,
+                    "limit": min(page_size, max_scan - fetched),
+                    "fields": "core,basic,metadata,time,io,usage",
+                }
+                if env_name:
+                    params["environment"] = env_name
+                if name:
+                    params["name"] = name
+                if cursor:
+                    params["cursor"] = cursor
+                rows, next_cursor = self.query_observations_page(params)
+                if not rows:
+                    break
+                fetched += len(rows)
+                for row in rows:
+                    if row.get("parentObservationId"):
+                        continue
+                    tid = row.get("traceId")
+                    if tid and tid not in by_trace:
+                        by_trace[tid] = row
+                if not next_cursor or len(rows) < params["limit"]:
+                    break
+                cursor = next_cursor
+        return sorted(by_trace.values(), key=lambda r: r.get("startTime") or "", reverse=True)
 
     def fetch_root_observations(self, env_name: str, root_name: str, since_iso: str, limit: int) -> list[dict[str, Any]]:
-        params: dict[str, Any] = {
-            "fromStartTime": since_iso,
-            "limit": limit,
-            "fields": "core,basic,metadata,time,io,usage",
-        }
-        if env_name:
-            params["environment"] = env_name
-        if root_name:
-            params["name"] = root_name
-        return self.query_observations(params)
+        return self.fetch_all_root_observations(env_name, [root_name] if root_name else [], since_iso, max_scan=max(limit * 3, 300))[:limit]
 
     def fetch_trace_observations(self, trace_id: str) -> list[dict[str, Any]]:
         return self.query_observations({
@@ -130,7 +277,13 @@ class OpenAIJudge:
         self.reasoning_effort = reasoning_effort
         self.timeout = timeout
 
-    def judge_trace(self, taxonomy: dict[str, Any], trace_digest: dict[str, Any], code_findings: list[dict[str, Any]]) -> dict[str, Any]:
+    def judge_trace(
+        self,
+        taxonomy: dict[str, Any],
+        trace_digest: dict[str, Any],
+        code_findings: list[dict[str, Any]],
+        profile: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         judge_cats = [
             {
                 "id": c["id"],
@@ -142,7 +295,7 @@ class OpenAIJudge:
             for c in taxonomy["categories"]
             if c.get("layer") in ("judge", "both")
         ]
-        domain_rules = taxonomy.get("domain_rules") or []
+        domain_rules = list(taxonomy.get("domain_rules") or []) + list((profile or {}).get("domain_rules") or [])
         rules_text = "\n".join(f"- {r}" for r in domain_rules) if domain_rules else "- 仅基于完整 Trace 证据做客观归因。"
 
         system_prompt = (
@@ -150,10 +303,11 @@ class OpenAIJudge:
             "你的任务是做【轨迹级首个故障点定位】，只报真正影响用户体验或事实准确性的明确问题。\n"
             "请严格遵守以下原则：\n"
             "1. 仔细核对完整输入、llm_context（包含多轮对话历史、记忆与预加载数据）、每个 Tool 的完整入参和返回结果、以及最终输出文本。\n"
-            "2. 严格避免吹毛求疵与误报：只有存在明确、可验证的硬伤时才判 has_issue=true；对于正常合理的解释与措辞，一律判 has_issue=false。\n"
-            "3. 若发现问题，必须定位【最先出错的 Span】（first_failure_span_id 与 first_failure_span_name），用简洁大白话写清因果链（causal_chain），并指明修复落点（remediation_target）与可执行建议（actionable_fix）。\n"
-            "4. 若未发现任何软错误，输出 has_issue=false, severity='NONE', primary_category='OK'。\n"
-            "5. 必须只输出合法 JSON。\n\n"
+            "2. 【禁止重复上报 Layer 1 硬规则】`layer1_code_findings` 仅供知晓已被代码规则捕获的问题，严禁把 Layer 1 已报的纯高延迟（HIGH_LATENCY_BOTTLENECK）、取消/超时、工具报错、空输出或确定性规则问题再次输出为 UNKNOWN_NEW_FAILURE 或重复项！若除 Layer 1 问题外回答内容与工具使用均正常，必须输出 has_issue=false, severity='NONE', primary_category='OK'。\n"
+            "3. 严格避免吹毛求疵与误报：只有存在明确、可验证的软硬伤时才判 has_issue=true；对于正常合理的解释、概念通俗转述或常规条件式建议，一律判 has_issue=false。\n"
+            "4. 若发现问题，必须定位【最先出错的 Span】（first_failure_span_id 与 first_failure_span_name），用简洁大白话写清因果链（causal_chain），并指明修复落点（remediation_target）与可执行建议（actionable_fix）。\n"
+            "5. 若未发现任何软错误，输出 has_issue=false, severity='NONE', primary_category='OK'。\n"
+            "6. 必须只输出合法 JSON。\n\n"
             f"领域补充规则：\n{rules_text}\n\n"
             f"可用软错误分类表（Error Taxonomy）：\n{json.dumps(judge_cats, ensure_ascii=False, indent=2)}\n\n"
             "输出 JSON Schema：\n"
@@ -174,7 +328,7 @@ class OpenAIJudge:
         user_payload = {
             "trace_digest": {
                 k: v for k, v in trace_digest.items()
-                if k not in ("history_turns_display", "tools_display")
+                if k not in ("history_turns_display", "tools_display", "context_preview", "page_data_preview")
             },
             "layer1_code_findings": code_findings,
         }
@@ -212,7 +366,7 @@ class OpenAIJudge:
 
 
 def extract_message_text(msg: dict[str, Any]) -> str:
-    """兼容标准 OpenAI messages.content 与 OTel GenAI messages.parts[].content 格式。"""
+    """Support both OpenAI messages.content and OTel GenAI messages.parts[].content."""
     content = msg.get("content")
     if isinstance(content, str) and content:
         return content
@@ -228,10 +382,7 @@ def extract_message_text(msg: dict[str, Any]) -> str:
 
 
 def extract_llm_context(sorted_obs: list[dict[str, Any]]) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
-    """
-    从输入最长的 GENERATION Span 中提取完整动态上下文（多轮历史 + 注入数据）以及可读前序对话。
-    仅跳过第 0 条超长固定 System Prompt，避免截断关键业务数据。
-    """
+    """Extract dynamic LLM context (multi-turn history + preloaded context) from longest GENERATION span."""
     gens = [o for o in sorted_obs if o.get("type") == "GENERATION" and o.get("input")]
     gens.sort(key=lambda o: len(str(o.get("input") or "")), reverse=True)
     for o in gens:
@@ -254,7 +405,7 @@ def extract_llm_context(sorted_obs: list[dict[str, Any]]) -> tuple[list[dict[str
             text = extract_message_text(m).strip()
             if not text:
                 continue
-            if idx == 0 and role == "system" and len(text) > 1500:
+            if idx == 0 and role == "system" and (text.startswith("# Who you are") or len(text) > 1500):
                 continue
             full_ctx.append({"role": role, "content": truncate_text(text, 60000)})
             if role in ("user", "assistant"):
@@ -268,7 +419,276 @@ def extract_llm_context(sorted_obs: list[dict[str, Any]]) -> tuple[list[dict[str
     return [], []
 
 
-def build_trace_digest(root: dict[str, Any], obs_list: list[dict[str, Any]]) -> dict[str, Any]:
+def extract_context_preview(llm_ctx: list[dict[str, str]], profile: dict[str, Any] | None = None) -> dict[str, str]:
+    """Extract key structured lines from system context using profile-configured prefixes."""
+    prefixes = (profile or {}).get("context_preview_prefixes") or []
+    if not prefixes:
+        return {}
+    preview: dict[str, str] = {}
+    for m in llm_ctx:
+        if m.get("role") != "system":
+            continue
+        for line in (m.get("content") or "").splitlines():
+            for prefix in prefixes:
+                if line.startswith(prefix):
+                    k = prefix.rstrip(":").strip()
+                    val = line[len(prefix):].strip()
+                    if len(val) > 1600:
+                        val = val[:400] + " ... [middle omitted] ... " + val[-1100:]
+                    preview[k] = val
+    return preview
+
+
+def _extract_outcome(root: dict[str, Any]) -> str:
+    md = root.get("metadata") or {}
+    attrs = md.get("attributes") if isinstance(md.get("attributes"), dict) else {}
+    for k, v in list(md.items()) + list(attrs.items()):
+        if str(k).endswith(".outcome") or k == "outcome":
+            return str(v)
+    return "error" if root.get("level") == "ERROR" else "ok"
+
+
+def _root_quick_profile(root: dict[str, Any], latency_threshold: float, profile: dict[str, Any] | None = None) -> dict[str, Any]:
+    """0-token fast root profiling for full-window overview and stratified sampling."""
+    prof = profile or {}
+    inp_obj = parse_json_maybe(root.get("input"))
+    out_raw = root.get("output")
+    out_str = (out_raw if isinstance(out_raw, str) else json.dumps(out_raw, ensure_ascii=False) if out_raw else "").strip()
+    md = root.get("metadata") or {}
+    outcome = _extract_outcome(root).lower()
+    status_msg = str(root.get("statusMessage") or "")
+    session_id = str(root.get("sessionId") or inp_obj.get("session_id") or md.get("session_id") or "")
+    user_id = str(root.get("userId") or inp_obj.get("user_id") or "")
+    root_name = str(root.get("name") or "")
+    latency_s = round(root.get("latency") or 0.0, 2)
+    level = str(root.get("level") or "")
+    mode = "page_analysis" if inp_obj.get("page_context") and not inp_obj.get("question") else "user_chat"
+    page_name = str((inp_obj.get("page_context") or {}).get("page") or "") if isinstance(inp_obj.get("page_context"), dict) else ""
+    resp_lang = str(inp_obj.get("response_language") or "").lower()
+    traffic_type = classify_traffic_type(user_id, session_id, prof)
+
+    explicit_reasons: list[str] = []
+    is_timeout = "DEADLINE" in status_msg.upper() or "TIMEOUT" in status_msg.upper()
+    is_cancel = outcome == "canceled" or "CANCEL" in status_msg.upper()
+    if is_timeout:
+        explicit_reasons.append("超时中断")
+    elif is_cancel and latency_s >= 2.0:
+        explicit_reasons.append(f"等待 {latency_s}s 取消")
+    elif level == "ERROR" and not is_cancel:
+        explicit_reasons.append("根 Span 报错")
+    if outcome == "ok" and not out_str:
+        explicit_reasons.append("ok 但空回复")
+    elif outcome == "ok" and len(out_str) > 40:
+        mid = len(out_str) // 2
+        head_chunk = out_str[: min(40, mid)].strip()
+        if head_chunk and out_str.count(head_chunk) >= 2:
+            explicit_reasons.append("输出重复拼接")
+    if outcome == "ok" and latency_s >= latency_threshold:
+        explicit_reasons.append(f"高延迟 {latency_s}s")
+    if outcome == "ok" and out_str:
+        for rf in eval_declarative_regex_rules(out_str, prof):
+            explicit_reasons.append(rf.get("rule_id") or "命中硬规则")
+
+    special_reasons: list[str] = []
+    special_kws = tuple(k.lower() for k in prof.get("special_root_keywords", []))
+    baseline_pages = set(prof.get("baseline_page_names", []))
+    if (special_kws and any(k in root_name.lower() for k in special_kws)) or (
+        page_name and baseline_pages and page_name not in baseline_pages
+    ):
+        special_reasons.append(f"特色入口({root_name or page_name})")
+    if resp_lang and not resp_lang.startswith(("en", "zh")):
+        special_reasons.append(f"小语种({resp_lang})")
+    slow_warn = float(prof.get("slow_warn_threshold", 6.0))
+    if mode == "page_analysis" and slow_warn <= latency_s < latency_threshold:
+        special_reasons.append(f"偏慢请求({latency_s}s)")
+
+    return {
+        "root": root,
+        "trace_id": root.get("traceId") or "",
+        "root_id": root.get("id") or "",
+        "user_id": user_id,
+        "session_id": session_id,
+        "traffic_type": traffic_type,
+        "mode": mode,
+        "page_name": page_name,
+        "root_name": root_name,
+        "start_time": root.get("startTime") or "",
+        "latency_s": latency_s,
+        "outcome": outcome,
+        "slot": _local_period_slot(root.get("startTime")),
+        "explicit_reasons": explicit_reasons,
+        "special_reasons": special_reasons,
+    }
+
+
+def _round_robin_by_slot(items: list[dict[str, Any]], quota: int, user_key_cap: int, used_counts: Counter) -> list[dict[str, Any]]:
+    if quota <= 0 or not items:
+        return []
+    by_slot: dict[int, list[dict[str, Any]]] = {0: [], 1: [], 2: [], 3: []}
+    for it in items:
+        by_slot[it["slot"]].append(it)
+    picked: list[dict[str, Any]] = []
+    while len(picked) < quota:
+        progressed = False
+        for s in (3, 2, 1, 0):
+            queue = by_slot[s]
+            while queue:
+                cand = queue.pop(0)
+                key = (cand["user_id"], cand["page_name"] or cand["root_name"] or cand["mode"])
+                if used_counts[key] >= user_key_cap:
+                    continue
+                used_counts[key] += 1
+                picked.append(cand)
+                progressed = True
+                break
+            if len(picked) >= quota:
+                break
+        if not progressed:
+            break
+    return picked
+
+
+def sample_high_value_roots(
+    all_roots: list[dict[str, Any]],
+    limit: int,
+    latency_threshold: float = 8.5,
+    include_synthetic: bool = False,
+    profile: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, int]], dict[str, Any]]:
+    """
+    Five-tier high-value stratified sampler (0 Token):
+      - Scans all window roots to produce an unbiased window_overview.
+      - Excludes synthetic/probe traffic from the main judge quota by default.
+      - Allocates budget: T0 Explicit Issues (100%) -> T1 Active User Chats (priority 100%, cap 50%)
+        -> T2 Complex/Special Paths -> T3 Deduplicated Time-Balanced Baseline.
+    """
+    profiles = [_root_quick_profile(r, latency_threshold, profile) for r in all_roots]
+    real_profiles = [p for p in profiles if p["traffic_type"] != "synthetic_check"]
+    syn_profiles = [p for p in profiles if p["traffic_type"] == "synthetic_check"]
+
+    real_times = [p["start_time"] for p in real_profiles if p["start_time"]]
+    all_times = [p["start_time"] for p in profiles if p["start_time"]]
+    real_explicit_all = [p for p in real_profiles if p["explicit_reasons"]]
+    syn_explicit_all = [p for p in syn_profiles if p["explicit_reasons"]]
+
+    explicit_breakdown = Counter()
+    for p in real_explicit_all:
+        for reason in p["explicit_reasons"]:
+            tag = reason.split()[0] if reason.startswith(("等待", "高延迟")) else reason
+            explicit_breakdown[tag] += 1
+
+    window_overview = {
+        "total_roots": len(profiles),
+        "real_user_total": len(real_profiles),
+        "real_user_chat_total": sum(1 for p in real_profiles if p["mode"] == "user_chat"),
+        "real_user_page_total": sum(1 for p in real_profiles if p["mode"] == "page_analysis"),
+        "real_user_unique_users": len({p["user_id"] for p in real_profiles if p["user_id"]}),
+        "real_user_explicit_issues": len(real_explicit_all),
+        "real_user_explicit_rate_pct": round(len(real_explicit_all) / len(real_profiles) * 100, 1) if real_profiles else 0.0,
+        "real_user_explicit_breakdown": dict(explicit_breakdown),
+        "synthetic_total": len(syn_profiles),
+        "synthetic_explicit_issues": len(syn_explicit_all),
+        "synthetic_sample_issues": [
+            {"trace_id": p["trace_id"], "root_id": p["root_id"], "user_id": p["user_id"], "latency_s": p["latency_s"], "reasons": p["explicit_reasons"]}
+            for p in syn_explicit_all[:8]
+        ],
+        "window_earliest": format_local_time(min(all_times)) if all_times else "",
+        "window_latest": format_local_time(max(all_times)) if all_times else "",
+        "real_earliest": format_local_time(min(real_times)) if real_times else "",
+        "real_latest": format_local_time(max(real_times)) if real_times else "",
+    }
+
+    pool_t0: list[dict[str, Any]] = []
+    pool_t1: list[dict[str, Any]] = []
+    pool_t2: list[dict[str, Any]] = []
+    pool_t3: list[dict[str, Any]] = []
+    for p in real_profiles:
+        if p["explicit_reasons"]:
+            pool_t0.append(p)
+        elif p["mode"] == "user_chat":
+            pool_t1.append(p)
+        elif p["special_reasons"]:
+            pool_t2.append(p)
+        else:
+            pool_t3.append(p)
+
+    selected: list[dict[str, Any]] = []
+    selected_ids: set[str] = set()
+    used_user_key: Counter = Counter()
+
+    def add_item(p: dict[str, Any], bucket: str, reason: str) -> None:
+        tid = p["trace_id"]
+        if tid in selected_ids:
+            return
+        selected_ids.add(tid)
+        r_copy = dict(p["root"])
+        r_copy["_sampling_bucket"] = bucket
+        r_copy["_sampling_reason"] = reason
+        selected.append(r_copy)
+        used_user_key[(p["user_id"], p["page_name"] or p["root_name"] or p["mode"])] += 1
+
+    # T0: Explicit hard issues (100% up to limit)
+    for p in pool_t0[:limit]:
+        add_item(p, "T0_EXPLICIT_ISSUE", "、".join(p["explicit_reasons"]))
+
+    # T1: Active user chats (priority 100%, up to 50% of budget when baseline exists)
+    t1_cap = max(10, limit // 2) if (pool_t2 or pool_t3) else limit
+    t1_quota = min(len(pool_t1), max(0, limit - len(selected)), t1_cap)
+    sess_counts = Counter(p["session_id"] for p in pool_t1 if p["session_id"])
+    pool_t1_sorted = sorted(
+        pool_t1,
+        key=lambda p: (1 if (p["session_id"] and sess_counts[p["session_id"]] >= 2) else 0, p["start_time"]),
+        reverse=True,
+    )
+    for p in pool_t1_sorted[:t1_quota]:
+        turns = sess_counts[p["session_id"]] if p["session_id"] else 1
+        add_item(p, "T1_USER_CHAT", f"真实用户多轮对话({turns}轮)" if turns >= 2 else "真实用户主动提问")
+
+    syn_picked = 0
+    if include_synthetic and syn_profiles and len(selected) < limit:
+        syn_quota = min(5, limit - len(selected), len(syn_profiles))
+        syn_sorted = sorted(syn_profiles, key=lambda p: (1 if p["explicit_reasons"] else 0, p["start_time"]), reverse=True)
+        for p in syn_sorted[:syn_quota]:
+            add_item(p, "T4_SYNTHETIC_CHECK", "、".join(p["explicit_reasons"]) if p["explicit_reasons"] else "巡检测试抽样")
+            syn_picked += 1
+
+    # T2: Complex / special paths
+    rem = max(0, limit - len(selected))
+    t2_quota = min(len(pool_t2), max(4, rem // 2) if pool_t3 else rem)
+    for p in _round_robin_by_slot(pool_t2, t2_quota, user_key_cap=2, used_counts=used_user_key):
+        add_item(p, "T2_COMPLEX_OR_SPECIAL", "、".join(p["special_reasons"]))
+
+    # T3: Deduplicated time-balanced baseline
+    rem = max(0, limit - len(selected))
+    if rem > 0 and pool_t3:
+        left = [p for p in pool_t3 if p["trace_id"] not in selected_ids]
+        for p in _round_robin_by_slot(left, rem, user_key_cap=1, used_counts=used_user_key):
+            add_item(p, "T3_PAGE_BASELINE", "去重分时段基线(每用户每入口1条)")
+        rem = max(0, limit - len(selected))
+        if rem > 0:
+            left = [p for p in pool_t3 if p["trace_id"] not in selected_ids]
+            for p in _round_robin_by_slot(left, rem, user_key_cap=2, used_counts=used_user_key):
+                add_item(p, "T3_PAGE_BASELINE", "去重分时段基线(放宽至2条)")
+        rem = max(0, limit - len(selected))
+        if rem > 0:
+            leftovers = [p for p in (pool_t2 + pool_t3 + pool_t1) if p["trace_id"] not in selected_ids]
+            for p in leftovers[:rem]:
+                b = "T2_COMPLEX_OR_SPECIAL" if p in pool_t2 else ("T1_USER_CHAT" if p in pool_t1 else "T3_PAGE_BASELINE")
+                add_item(p, b, "低量窗口全量补齐")
+
+    counts = Counter(r["_sampling_bucket"] for r in selected)
+    sampling_stats = {
+        "T0_EXPLICIT_ISSUE": {"pool": len(pool_t0), "sampled": counts["T0_EXPLICIT_ISSUE"]},
+        "T1_USER_CHAT": {"pool": len(pool_t1), "sampled": counts["T1_USER_CHAT"]},
+        "T2_COMPLEX_OR_SPECIAL": {"pool": len(pool_t2), "sampled": counts["T2_COMPLEX_OR_SPECIAL"]},
+        "T3_PAGE_BASELINE": {"pool": len(pool_t3), "sampled": counts["T3_PAGE_BASELINE"]},
+        "T4_SYNTHETIC_CHECK": {"pool": len(syn_profiles), "sampled": syn_picked},
+    }
+    selected.sort(key=lambda r: r.get("startTime") or "", reverse=True)
+    return selected, sampling_stats, window_overview
+
+
+def build_trace_digest(root: dict[str, Any], obs_list: list[dict[str, Any]], profile: dict[str, Any] | None = None) -> dict[str, Any]:
     inp_raw = root.get("input")
     inp_obj = parse_json_maybe(inp_raw)
     out_raw = root.get("output")
@@ -310,20 +730,14 @@ def build_trace_digest(root: dict[str, Any], obs_list: list[dict[str, Any]]) -> 
         spans_compact.append(item)
 
     md = root.get("metadata") or {}
-    attrs = md.get("attributes") if isinstance(md.get("attributes"), dict) else {}
-    outcome = ""
-    for k, v in list(md.items()) + list(attrs.items()):
-        if str(k).endswith(".outcome") or k == "outcome":
-            outcome = str(v)
-            break
-    if not outcome:
-        outcome = "error" if root.get("level") == "ERROR" else "ok"
-
+    outcome = _extract_outcome(root)
     session_id = root.get("sessionId") or inp_obj.get("session_id") or md.get("session_id") or ""
     user_id = root.get("userId") or inp_obj.get("user_id") or ""
+    mode = "page_analysis" if inp_obj.get("page_context") and not inp_obj.get("question") else "user_chat"
     question = inp_obj.get("question") or inp_obj.get("query") or inp_obj.get("message") or (inp_raw if isinstance(inp_raw, str) and not inp_obj else "")
 
     llm_ctx, history_display = extract_llm_context(sorted_obs)
+    context_preview = extract_context_preview(llm_ctx, profile)
 
     return {
         "trace_id": root.get("traceId"),
@@ -331,11 +745,19 @@ def build_trace_digest(root: dict[str, Any], obs_list: list[dict[str, Any]]) -> 
         "root_name": root.get("name") or "",
         "user_id": str(user_id),
         "session_id": str(session_id),
+        "traffic_type": classify_traffic_type(str(user_id), str(session_id), profile),
+        "sampling_bucket": str(root.get("_sampling_bucket") or ""),
+        "sampling_reason": str(root.get("_sampling_reason") or ""),
         "start_time": root.get("startTime"),
         "latency_s": round(root.get("latency") or 0.0, 2),
         "level": root.get("level"),
         "outcome": outcome,
         "status_message": truncate_text(root.get("statusMessage"), 200),
+        "mode": mode,
+        "local_time": inp_obj.get("local_time"),
+        "response_language": inp_obj.get("response_language"),
+        "page_context": inp_obj.get("page_context"),
+        "context_preview": context_preview,
         "root_input": truncate_text(inp_raw, 4000),
         "question": truncate_text(question, 1000),
         "llm_context": llm_ctx,
@@ -346,21 +768,37 @@ def build_trace_digest(root: dict[str, Any], obs_list: list[dict[str, Any]]) -> 
     }
 
 
-def run_layer1_rules(digest: dict[str, Any], latency_threshold: float = 8.5) -> list[dict[str, Any]]:
-    """Layer 1：确定性代码规则归因（0 成本，100% 稳定）。"""
+def _cat_id(default_id: str, profile: dict[str, Any] | None = None) -> str:
+    aliases = (profile or {}).get("category_aliases") or {}
+    return str(aliases.get(default_id, default_id))
+
+
+def run_layer1_rules(
+    digest: dict[str, Any],
+    latency_threshold: float = 8.5,
+    profile: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Layer 1: Deterministic code rules (0 Token, 100% stable) + profile declarative regex rules."""
     findings: list[dict[str, Any]] = []
     status_msg = digest.get("status_message") or ""
     outcome = (digest.get("outcome") or "").lower()
     final_out = (digest.get("final_output") or "").strip()
+    root_name = digest.get("root_name") or "root"
+
+    cat_cancel = _cat_id("CLIENT_CANCEL_OR_TIMEOUT", profile)
+    cat_tool_err = _cat_id("TOOL_OR_BACKEND_ERROR", profile)
+    cat_output = _cat_id("OUTPUT_OR_GUARDRAIL_DEFECT", profile)
+    cat_redundant = _cat_id("REDUNDANT_TOOL_OR_SKILL", profile)
+    cat_latency = _cat_id("HIGH_LATENCY_BOTTLENECK", profile)
 
     is_timeout = "DEADLINE" in status_msg.upper() or "TIMEOUT" in status_msg.upper()
     is_cancel = outcome == "canceled" or "CANCEL" in status_msg.upper()
     if is_timeout:
         findings.append({
-            "category": "CLIENT_CANCEL_OR_TIMEOUT",
+            "category": cat_cancel,
             "severity": "P1",
             "first_failure_span_id": digest["root_id"],
-            "first_failure_span_name": digest["root_name"] or "root",
+            "first_failure_span_name": root_name,
             "causal_chain": f"请求耗时 {digest['latency_s']}s 后超时中断（status={status_msg[:100]}）。",
             "remediation_target": "client_ux",
             "actionable_fix": "排查慢模型或慢下游取数节点，缩短首字延迟（TTFT）。",
@@ -368,16 +806,16 @@ def run_layer1_rules(digest: dict[str, Any], latency_threshold: float = 8.5) -> 
     elif is_cancel and digest["latency_s"] >= 2.0:
         sev = "P1" if digest["latency_s"] >= 3.0 else "P2"
         findings.append({
-            "category": "CLIENT_CANCEL_OR_TIMEOUT",
+            "category": cat_cancel,
             "severity": sev,
             "first_failure_span_id": digest["root_id"],
-            "first_failure_span_name": digest["root_name"] or "root",
+            "first_failure_span_name": root_name,
             "causal_chain": f"用户等待 {digest['latency_s']}s 后主动取消请求（outcome={outcome}），可能因首字偏慢导致流失。",
             "remediation_target": "client_ux",
             "actionable_fix": "排查首字延迟（TTFT）与前置取数耗时，减少等待超 3s 导致的取消。",
         })
 
-    for sp in digest["spans"]:
+    for sp in digest.get("spans", []):
         if sp["id"] == digest["root_id"]:
             continue
         is_tool_or_rpc = sp["type"] == "TOOL" or "/" in sp["name"]
@@ -386,7 +824,7 @@ def run_layer1_rules(digest: dict[str, Any], latency_threshold: float = 8.5) -> 
             if "context canceled" in sm.lower() and is_cancel:
                 continue
             findings.append({
-                "category": "TOOL_OR_BACKEND_ERROR",
+                "category": cat_tool_err,
                 "severity": "P0",
                 "first_failure_span_id": sp["id"],
                 "first_failure_span_name": sp["name"],
@@ -398,10 +836,10 @@ def run_layer1_rules(digest: dict[str, Any], latency_threshold: float = 8.5) -> 
 
     if outcome == "ok" and not final_out:
         findings.append({
-            "category": "OUTPUT_OR_GUARDRAIL_DEFECT",
+            "category": cat_output,
             "severity": "P0",
             "first_failure_span_id": digest["root_id"],
-            "first_failure_span_name": digest["root_name"] or "root",
+            "first_failure_span_name": root_name,
             "causal_chain": "请求返回正常状态，但最终回复为空。",
             "remediation_target": "backend_code",
             "actionable_fix": "检查流式聚合与空输出兜底逻辑。",
@@ -411,22 +849,22 @@ def run_layer1_rules(digest: dict[str, Any], latency_threshold: float = 8.5) -> 
         head_chunk = final_out[: min(40, mid)].strip()
         if head_chunk and final_out.count(head_chunk) >= 2:
             findings.append({
-                "category": "OUTPUT_OR_GUARDRAIL_DEFECT",
+                "category": cat_output,
                 "severity": "P0",
                 "first_failure_span_id": digest["root_id"],
-                "first_failure_span_name": digest["root_name"] or "root",
+                "first_failure_span_name": root_name,
                 "causal_chain": "最终回复出现明显重复拼接的段落（疑似门控或模板重复发射）。",
                 "remediation_target": "backend_code",
                 "actionable_fix": "排查护栏/门控与流式输出回调是否重复写入同一文案。",
             })
 
     seen_tools: set[tuple[str, str]] = set()
-    for sp in digest["spans"]:
+    for sp in digest.get("spans", []):
         if sp["type"] == "TOOL":
             sig = (sp["name"], sp.get("input", ""))
             if sig in seen_tools:
                 findings.append({
-                    "category": "REDUNDANT_TOOL_OR_SKILL",
+                    "category": cat_redundant,
                     "severity": "P2",
                     "first_failure_span_id": sp["id"],
                     "first_failure_span_name": sp["name"],
@@ -437,13 +875,18 @@ def run_layer1_rules(digest: dict[str, Any], latency_threshold: float = 8.5) -> 
                 break
             seen_tools.add(sig)
 
+    if outcome == "ok" and final_out:
+        for rf in eval_declarative_regex_rules(final_out, profile):
+            rf["first_failure_span_id"] = digest["root_id"]
+            findings.append(rf)
+
     if outcome == "ok" and digest["latency_s"] >= latency_threshold:
         slowest = max(
-            [s for s in digest["spans"] if s["id"] != digest["root_id"]] or [digest],
+            [s for s in digest.get("spans", []) if s["id"] != digest["root_id"]] or [digest],
             key=lambda x: x.get("latency_s", 0),
         )
         findings.append({
-            "category": "HIGH_LATENCY_BOTTLENECK",
+            "category": cat_latency,
             "severity": "P2",
             "first_failure_span_id": slowest.get("id") or digest["root_id"],
             "first_failure_span_name": slowest.get("name") or "root",
@@ -455,7 +898,11 @@ def run_layer1_rules(digest: dict[str, Any], latency_threshold: float = 8.5) -> 
     return findings
 
 
-def merge_attribution(digest: dict[str, Any], code_findings: list[dict[str, Any]], judge_result: dict[str, Any] | None) -> dict[str, Any]:
+def merge_attribution(
+    digest: dict[str, Any],
+    code_findings: list[dict[str, Any]],
+    judge_result: dict[str, Any] | None,
+) -> dict[str, Any]:
     sev_rank = {"P0": 0, "P1": 1, "P2": 2, "NONE": 3}
     all_issues: list[dict[str, Any]] = []
 
@@ -473,14 +920,25 @@ def merge_attribution(digest: dict[str, Any], code_findings: list[dict[str, Any]
 
     if judge_result and judge_result.get("has_issue"):
         cat = judge_result.get("primary_category") or "UNKNOWN_NEW_FAILURE"
-        if cat != "OK":
+        j_chain = judge_result.get("causal_chain") or ""
+        has_l1_latency = any(f["category"] == "HIGH_LATENCY_BOTTLENECK" for f in code_findings)
+        is_dup_latency = (
+            cat == "UNKNOWN_NEW_FAILURE"
+            and has_l1_latency
+            and any(k in j_chain for k in ("耗时", "延迟", "阈值", "latency", "timeout"))
+        )
+        is_dup_custom = any(
+            f["category"] == cat and any(kw in j_chain for kw in (f.get("dedup_judge_keywords") or []))
+            for f in code_findings
+        )
+        if cat != "OK" and not is_dup_latency and not is_dup_custom:
             all_issues.append({
                 "source": "AI 裁判",
                 "category": cat,
                 "severity": judge_result.get("severity") or "P1",
                 "first_failure_span_id": judge_result.get("first_failure_span_id") or digest["root_id"],
                 "first_failure_span_name": judge_result.get("first_failure_span_name") or "unknown",
-                "causal_chain": judge_result.get("causal_chain") or "",
+                "causal_chain": j_chain,
                 "remediation_target": judge_result.get("remediation_target") or "system_prompt",
                 "actionable_fix": judge_result.get("actionable_fix") or "",
                 "confidence": judge_result.get("confidence"),
@@ -489,16 +947,22 @@ def merge_attribution(digest: dict[str, Any], code_findings: list[dict[str, Any]
     base = {
         "trace_id": digest["trace_id"],
         "root_id": digest["root_id"],
-        "root_name": digest["root_name"],
+        "root_name": digest.get("root_name", ""),
         "user_id": digest["user_id"],
         "session_id": digest["session_id"],
+        "traffic_type": digest.get("traffic_type", "real_user"),
+        "sampling_bucket": digest.get("sampling_bucket", ""),
+        "sampling_reason": digest.get("sampling_reason", ""),
         "start_time": digest["start_time"],
+        "mode": digest.get("mode", "user_chat"),
         "latency_s": digest["latency_s"],
         "outcome": digest["outcome"],
         "question": digest["question"],
-        "root_input": digest["root_input"],
-        "history_turns": digest["history_turns_display"],
-        "tools": digest["tools_display"],
+        "page_context": digest.get("page_context"),
+        "context_preview": digest.get("context_preview") or {},
+        "root_input": digest.get("root_input", ""),
+        "history_turns": digest.get("history_turns_display", []),
+        "tools": digest.get("tools_display", []),
         "final_output": digest["final_output"],
     }
 
@@ -528,6 +992,73 @@ def merge_attribution(digest: dict[str, Any], code_findings: list[dict[str, Any]
     return base
 
 
+def build_root_cause_clusters(
+    issues: list[dict[str, Any]],
+    cat_map: dict[str, str],
+    profile: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Aggregate repeated failure modes into root-cause clusters (profile rules + generic fallback)."""
+    custom_rules = (profile or {}).get("cluster_rules") or []
+    clusters: dict[str, dict[str, Any]] = {}
+    for r in issues:
+        cat = r["primary_category"]
+        chain = r.get("causal_chain") or ""
+        tools = [t["name"] for t in r.get("tools", [])]
+        matched = None
+        for cr in custom_rules:
+            if cr.get("category") and cr["category"] != cat:
+                continue
+            kws = cr.get("chain_keywords") or []
+            if kws and not any(k in chain for k in kws):
+                continue
+            if cr.get("min_tool_name") and tools.count(cr["min_tool_name"]) < int(cr.get("min_tool_count", 1)):
+                continue
+            matched = (cr["key"], cr["title"], cr.get("desc") or chain[:120])
+            break
+        if matched:
+            key, title, desc = matched
+        elif cat == "CLIENT_CANCEL_OR_TIMEOUT":
+            key, title, desc = "CLIENT_CANCEL_TIMEOUT", "客户端取消或超时中断", "请求耗时偏长触发客户端取消或超时中断。"
+        elif cat == "HIGH_LATENCY_BOTTLENECK":
+            span = r.get("first_failure_span_name") or "root"
+            key, title, desc = f"HIGH_LATENCY:{span}", f"高延迟瓶颈（{span}）", chain[:120]
+        else:
+            span = r.get("first_failure_span_name") or "other"
+            key, title, desc = f"{cat}:{span}", f"{cat_map.get(cat, cat)}（{span}）", chain[:120]
+
+        if key not in clusters:
+            clusters[key] = {
+                "key": key,
+                "title": title,
+                "category": cat,
+                "severity": r["severity"],
+                "remediation_target": r["remediation_target"],
+                "desc": desc,
+                "count": 0,
+                "real_user_count": 0,
+                "synthetic_count": 0,
+                "traces": [],
+            }
+        c = clusters[key]
+        c["count"] += 1
+        if r.get("traffic_type") == "synthetic_check":
+            c["synthetic_count"] += 1
+        else:
+            c["real_user_count"] += 1
+        if {"P0": 0, "P1": 1, "P2": 2}.get(r["severity"], 9) < {"P0": 0, "P1": 1, "P2": 2}.get(c["severity"], 9):
+            c["severity"] = r["severity"]
+        c["traces"].append({
+            "trace_id": r["trace_id"],
+            "root_id": r["root_id"],
+            "user_id": r["user_id"],
+            "traffic_type": r.get("traffic_type", "real_user"),
+        })
+
+    out = list(clusters.values())
+    out.sort(key=lambda x: ({"P0": 0, "P1": 1, "P2": 2}.get(x["severity"], 9), -x["real_user_count"], -x["count"]))
+    return out
+
+
 def build_ui_link(template: str, r: dict[str, Any], env_name: str) -> str:
     if not template:
         return ""
@@ -541,7 +1072,14 @@ def build_ui_link(template: str, r: dict[str, Any], env_name: str) -> str:
     )
 
 
-def render_html_report(results: list[dict[str, Any]], taxonomy: dict[str, Any], meta: dict[str, Any]) -> str:
+def render_html_report(
+    results: list[dict[str, Any]],
+    taxonomy: dict[str, Any],
+    meta: dict[str, Any],
+    window_overview: dict[str, Any] | None = None,
+    sampling_buckets: list[dict[str, Any]] | None = None,
+    profile: dict[str, Any] | None = None,
+) -> str:
     cat_map = {c["id"]: c["name"] for c in taxonomy["categories"]}
     total = len(results)
     issues = [r for r in results if r["has_issue"]]
@@ -555,12 +1093,16 @@ def render_html_report(results: list[dict[str, Any]], taxonomy: dict[str, Any], 
 
     cat_counter = Counter(r["primary_category"] for r in issues)
     target_counter = Counter(r["remediation_target"] for r in issues)
+    clusters = build_root_cause_clusters(issues, cat_map, profile)
+    wo = window_overview or {}
+    buckets = sampling_buckets or []
 
     target_labels = {
         "system_prompt": "System Prompt 约束",
         "skill_prompt": "Skill 触发与指令",
         "tool_schema": "Tool Schema 与参数说明",
         "retrieval_or_memory": "检索 / 记忆模块",
+        "retrieval_or_lum": "检索 / 记忆模块",
         "backend_code": "后端代码 / 门控 / 耗时",
         "client_ux": "客户端交互 / 首字延迟",
         "none": "无需修复",
@@ -568,11 +1110,25 @@ def render_html_report(results: list[dict[str, Any]], taxonomy: dict[str, Any], 
 
     trace_tpl = meta.get("trace_ui_url_template") or ""
     sess_tpl = meta.get("session_ui_url_template") or ""
+    report_title = meta.get("report_title") or "AI Agent 自动评测与轨迹归因报告"
 
     def sev_badge(sev: str) -> str:
         cls = {"P0": "b-p0", "P1": "b-p1", "P2": "b-p2"}.get(sev, "b-ok")
         lbl = {"P0": "P0 严重", "P1": "P1 需关注", "P2": "P2 优化", "NONE": "正常"}.get(sev, sev)
         return f"<span class='badge {cls}'>{html.escape(lbl)}</span>"
+
+    def bucket_badge(b: str) -> str:
+        if not b:
+            return ""
+        bm = BUCKET_META.get(b, {"short": b})
+        cls = {
+            "T0_EXPLICIT_ISSUE": "b-t0",
+            "T1_USER_CHAT": "b-t1",
+            "T2_COMPLEX_OR_SPECIAL": "b-t2",
+            "T3_PAGE_BASELINE": "b-t3",
+            "T4_SYNTHETIC_CHECK": "b-syn",
+        }.get(b, "b-env")
+        return f"<span class='badge {cls}'>{html.escape(bm['short'])}</span>"
 
     summary_items = []
     for cat_id, cnt in cat_counter.most_common(5):
@@ -585,6 +1141,57 @@ def render_html_report(results: list[dict[str, Any]], taxonomy: dict[str, Any], 
         )
     if not summary_items:
         summary_items.append("<li>本次抽检轨迹全部通过硬规则与 AI 轨迹归因核验，未发现明确异常。</li>")
+
+    bucket_rows = []
+    for bk in buckets:
+        b_id = bk["bucket"]
+        bm = BUCKET_META.get(b_id, {"label": b_id, "desc": ""})
+        rate_str = f"{bk['issue_rate_pct']:.1f}%" if bk["sampled"] > 0 else "未进裁判"
+        sev_str = bk.get("severity_summary") or ("—" if bk["sampled"] == 0 else "全部正常")
+        bucket_rows.append(
+            f"<tr>"
+            f"<td>{bucket_badge(b_id)} <strong>{html.escape(bm['label'])}</strong><div class='muted' style='font-size:12px;margin-top:2px;'>{html.escape(bm['desc'])}</div></td>"
+            f"<td class='num'>{bk['pool']}</td>"
+            f"<td class='num'><strong>{bk['sampled']}</strong></td>"
+            f"<td class='num'><strong>{bk['issues']}</strong></td>"
+            f"<td class='num'>{html.escape(rate_str)}</td>"
+            f"<td>{html.escape(sev_str)}</td>"
+            f"</tr>"
+        )
+
+    syn_health_html = ""
+    if wo.get("synthetic_total", 0) > 0:
+        syn_bad = wo.get("synthetic_explicit_issues", 0)
+        syn_links = " · ".join(
+            f"<a href='{html.escape(build_ui_link(trace_tpl, item, meta['env']) or '#')}' target='_blank'><code>{html.escape(item['trace_id'][:8])}</code>({html.escape('/'.join(item['reasons']))})</a>"
+            for item in wo.get("synthetic_sample_issues", [])[:5]
+        )
+        syn_health_html = (
+            f"<div class='syn-bar'>🧪 <strong>巡检/测试流量独立体检栏：</strong>共 <strong>{wo['synthetic_total']}</strong> 条已剥离主配额，"
+            f"0 Token 硬体检发现 <strong style='color:{'var(--p1)' if syn_bad else 'var(--ok)'}'>{syn_bad} 条</strong>硬异常"
+            + (f"：{syn_links}" if syn_links else "（全部通过）")
+            + "</div>"
+        )
+
+    cluster_rows = []
+    for cl in clusters:
+        t_lbl = target_labels.get(cl["remediation_target"], cl["remediation_target"])
+        sample_links = " · ".join(
+            f"<a href='{html.escape(build_ui_link(trace_tpl, tr, meta['env']) or '#')}' target='_blank'><code>{html.escape(tr['trace_id'][:8])}</code></a>"
+            for tr in cl["traces"][:6]
+        )
+        if len(cl["traces"]) > 6:
+            sample_links += f" 等 {len(cl['traces'])} 条"
+        scope_text = f"真实用户 <strong>{cl['real_user_count']}</strong>" + (f" / 测试 {cl['synthetic_count']}" if cl["synthetic_count"] else "")
+        cluster_rows.append(
+            f"<tr>"
+            f"<td>{sev_badge(cl['severity'])} <strong>{html.escape(cl['title'])}</strong><div class='muted' style='font-size:12px;margin-top:2px;'>{html.escape(cl['desc'])}</div></td>"
+            f"<td class='num'><strong>{cl['count']}</strong></td>"
+            f"<td>{scope_text}</td>"
+            f"<td>{html.escape(t_lbl)}</td>"
+            f"<td>{sample_links}</td>"
+            f"</tr>"
+        )
 
     cat_rows = []
     for cat_id, cnt in cat_counter.most_common():
@@ -637,8 +1244,15 @@ def render_html_report(results: list[dict[str, Any]], taxonomy: dict[str, Any], 
                 hist_html.append(f"<div class='bubble {cls}'><div class='b-role'>{role_cn}</div><div class='b-text'>{html.escape(truncate_text(h['content'], 600))}</div></div>")
             chat_parts.append(f"<details class='sub-details'><summary>展开前序对话（共 {len(r['history_turns'])} 条）</summary><div class='chat-flow'>{''.join(hist_html)}</div></details>")
 
-        cur_q = r["question"] or r["root_input"] or "(empty input)"
+        cur_q = r["question"] or (json.dumps(r["page_context"], ensure_ascii=False) if r.get("page_context") else r.get("root_input")) or "(empty input)"
         chat_parts.append(f"<div class='bubble bubble-user'><div class='b-role'>本轮输入 · {format_local_time(r['start_time'])}</div><div class='b-text'>{html.escape(cur_q)}</div></div>")
+
+        if r.get("context_preview"):
+            pv_text = "\n".join(f"{k}: {v}" for k, v in r["context_preview"].items())
+            chat_parts.append(
+                f"<details class='tool-box'><summary>📄 预加载上下文摘录（<code>{', '.join(r['context_preview'].keys())}</code>）</summary>"
+                f"<pre class='code-pre'>{html.escape(pv_text)}</pre></details>"
+            )
 
         if r.get("tools"):
             tool_items = []
@@ -657,7 +1271,7 @@ def render_html_report(results: list[dict[str, Any]], taxonomy: dict[str, Any], 
             f"<div class='case-card sev-{html.escape(r['severity'].lower())}'>"
             f"  <div class='case-header'>"
             f"    <div class='case-title'>"
-            f"      <span class='case-idx'>#{idx}</span> {sev_badge(r['severity'])} "
+            f"      <span class='case-idx'>#{idx}</span> {sev_badge(r['severity'])} {bucket_badge(r.get('sampling_bucket', ''))} "
             f"      <strong>{html.escape(cname)}</strong>"
             f"      <span class='meta-pill'>用户 {html.escape(r['user_id'] or '-')}</span>"
             f"      <span class='meta-pill'>{r['latency_s']}s</span>"
@@ -675,7 +1289,7 @@ def render_html_report(results: list[dict[str, Any]], taxonomy: dict[str, Any], 
 
     all_rows = []
     for r in results:
-        q_short = r["question"] or r["root_name"]
+        q_short = r["question"] or (r.get("page_context") or {}).get("page") or r.get("root_name") or ""
         cat_label = "正常通过" if not r["has_issue"] else cat_map.get(r["primary_category"], r["primary_category"])
         t_names = ", ".join(t["name"] for t in r.get("tools", [])) or "无"
         t_link = build_ui_link(trace_tpl, r, meta["env"])
@@ -686,11 +1300,12 @@ def render_html_report(results: list[dict[str, Any]], taxonomy: dict[str, Any], 
         if s_link:
             links.append(f"<a href='{html.escape(s_link)}' target='_blank'>多轮↗</a>")
         link_html = " · ".join(links) if links else f"<code>{html.escape(r['trace_id'][:10])}</code>"
+        b_id = r.get("sampling_bucket") or ""
         row_cls = "row-issue" if r["has_issue"] else "row-ok"
         all_rows.append(
-            f"<tr class='{row_cls}' data-issue='{'1' if r['has_issue'] else '0'}'>"
+            f"<tr class='{row_cls}' data-issue='{'1' if r['has_issue'] else '0'}' data-bucket='{html.escape(b_id)}'>"
             f"<td style='white-space:nowrap;'>{format_local_time(r['start_time'])}</td>"
-            f"<td>{html.escape(r['user_id'] or '-')}</td>"
+            f"<td>{bucket_badge(b_id)} {html.escape(r['user_id'] or '-')}</td>"
             f"<td>{html.escape(truncate_text(q_short, 40))}</td>"
             f"<td><code>{html.escape(t_names)}</code></td>"
             f"<td class='num'>{r['latency_s']}s</td>"
@@ -699,12 +1314,29 @@ def render_html_report(results: list[dict[str, Any]], taxonomy: dict[str, Any], 
             f"</tr>"
         )
 
+    funnel_section = ""
+    if bucket_rows or syn_health_html:
+        funnel_section = f"""
+  <div class="section">
+    <h2>一、高价值分层抽样漏斗与各桶独立异常率（防抽偏口径）</h2>
+    <table>
+      <thead><tr><th>价值分桶</th><th class="num">窗口全量</th><th class="num">抽中深查</th><th class="num">检出异常</th><th class="num">本桶异常率</th><th>严重度分布</th></tr></thead>
+      <tbody>{''.join(bucket_rows)}</tbody>
+    </table>
+    {syn_health_html}
+  </div>"""
+
+    real_total_disp = wo.get("real_user_total", total)
+    exp_cnt_disp = wo.get("real_user_explicit_issues", 0)
+    exp_rate_disp = wo.get("real_user_explicit_rate_pct", 0.0)
+    time_span = f"{wo.get('real_earliest')} ~ {wo.get('real_latest')}" if wo.get("real_earliest") else f"近 {meta['hours']} 小时"
+
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Agent Trace Automated RCA Report · {html.escape(meta['report_date'])}</title>
+<title>{html.escape(report_title)} · {html.escape(meta['report_date'])}</title>
 <style>
   :root {{
     --bg: #f4f6f9; --card: #ffffff; --border: #e5e7eb; --text: #111827; --muted: #6b7280;
@@ -739,6 +1371,12 @@ def render_html_report(results: list[dict[str, Any]], taxonomy: dict[str, Any], 
   .b-p1 {{ background: var(--p1-bg); color: var(--p1); border: 1px solid #fde68a; }}
   .b-p2 {{ background: var(--p2-bg); color: var(--p2); border: 1px solid #bfdbfe; }}
   .b-env {{ background: #f3f4f6; color: #374151; border: 1px solid #d1d5db; margin-right: 4px; }}
+  .b-syn {{ background: #f3e8ff; color: #7e22ce; border: 1px solid #d8b4fe; }}
+  .b-t0 {{ background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; }}
+  .b-t1 {{ background: #eef2ff; color: #3730a3; border: 1px solid #c7d2fe; }}
+  .b-t2 {{ background: #fff7ed; color: #c2410c; border: 1px solid #fed7aa; }}
+  .b-t3 {{ background: #f0f9ff; color: #0369a1; border: 1px solid #bae6fd; }}
+  .syn-bar {{ margin-top: 12px; padding: 10px 14px; border-radius: 8px; background: #faf5ff; border: 1px solid #e9d5ff; font-size: 13px; color: #581c87; }}
   code {{ background: #f3f4f6; padding: 1px 5px; border-radius: 4px; font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }}
   .case-card {{ border: 1px solid var(--border); border-radius: 12px; margin-bottom: 16px; overflow: hidden; background: #fff; }}
   .case-card.sev-p0 {{ border-left: 4px solid var(--p0); }}
@@ -780,46 +1418,56 @@ def render_html_report(results: list[dict[str, Any]], taxonomy: dict[str, Any], 
 <body>
 <div class="container">
   <div class="header-card">
-    <h1>AI Agent 自动评测与轨迹归因报告 · {html.escape(meta['report_date'])}</h1>
+    <h1>{html.escape(report_title)} · {html.escape(meta['report_date'])}</h1>
     <div class="meta">
       环境 <code>{html.escape(meta['env'] or 'all')}</code> ·
-      窗口：近 {meta['hours']} 小时 ·
-      样本：<strong>{total}</strong> 条 ·
+      窗口：近 {meta['hours']} 小时（覆盖 {html.escape(time_span)}） ·
+      全量真实用户 <strong>{real_total_disp}</strong> 条 → 深度归因 <strong>{total}</strong> 条 ·
       裁判：<code>{html.escape(meta['judge_model'])}</code> ·
-      分类表：<code>{html.escape(taxonomy.get('version', 'v1'))}</code>
+      分类表：<code>{html.escape(taxonomy.get('version', 'v1'))}</code> ·
+      引擎：<code>agent-trace-rca {SCRIPT_VERSION}</code>
     </div>
     <div class="summary-box">
       <strong>一句话结论：</strong>
-      共抽检 <strong>{total}</strong> 条完整轨迹，健康通过 <strong>{ok_count} 条（{pass_rate:.1f}%）</strong>，检出异常 <strong>{len(issues)} 条（{issue_rate:.1f}%）</strong>（P0: {p0_cnt} · P1: {p1_cnt} · P2: {p2_cnt}）。
+      共抽检 <strong>{total}</strong> 条高价值轨迹，健康通过 <strong>{ok_count} 条（{pass_rate:.1f}%）</strong>，检出异常 <strong>{len(issues)} 条（{issue_rate:.1f}%）</strong>（P0: {p0_cnt} · P1: {p1_cnt} · P2: {p2_cnt}）。
       <ul>{''.join(summary_items)}</ul>
     </div>
   </div>
 
   <div class="kpi-grid">
     <div class="kpi">
-      <div class="label">健康通过率</div>
-      <div class="val" style="color:var(--ok)">{pass_rate:.1f}%</div>
-      <div class="sub">通过 {ok_count} / 总抽检 {total}</div>
+      <div class="label">窗口全量真实用户（无偏大盘）</div>
+      <div class="val" style="color:var(--primary)">{real_total_disp} 条</div>
+      <div class="sub">0 Token 显性硬异常 {exp_cnt_disp} 条（{exp_rate_disp:.1f}%）</div>
     </div>
     <div class="kpi">
-      <div class="label">检出异常数</div>
-      <div class="val" style="color:{'var(--p0)' if p0_cnt else 'var(--p1)' if p1_cnt else 'var(--ok)'}">{len(issues)} 条</div>
-      <div class="sub">P0 严重 {p0_cnt} · P1 需关注 {p1_cnt} · P2 优化 {p2_cnt}</div>
+      <div class="label">抽检健康通过率</div>
+      <div class="val" style="color:var(--ok)">{pass_rate:.1f}%</div>
+      <div class="sub">通过 {ok_count} / 总抽检 {total}（P0:{p0_cnt} · P1:{p1_cnt} · P2:{p2_cnt}）</div>
     </div>
     <div class="kpi">
       <div class="label">检出来源（硬规则 / AI 裁判）</div>
       <div class="val">{sum(1 for r in issues if any(i['source']=='代码规则' for i in r['issues']))} / {sum(1 for r in issues if any(i['source']=='AI 裁判' for i in r['issues']))}</div>
-      <div class="sub">硬规则抓取消/报错/超时，裁判抓静默失败</div>
+      <div class="sub">硬规则零成本兜底，裁判抓语义软缺陷</div>
     </div>
     <div class="kpi">
-      <div class="label">头号修复落点</div>
-      <div class="val" style="font-size:17px;padding-top:6px;">{html.escape(target_labels.get(target_counter.most_common(1)[0][0], '无') if target_counter else '无异常')}</div>
+      <div class="label">共性根因簇 / 头号落点</div>
+      <div class="val" style="font-size:17px;padding-top:6px;">{len(clusters)} 簇 · {html.escape(target_labels.get(target_counter.most_common(1)[0][0], '无') if target_counter else '无异常')}</div>
       <div class="sub">{f"共涉及 {target_counter.most_common(1)[0][1]} 条异常" if target_counter else "全量健康"}</div>
     </div>
   </div>
+  {funnel_section}
 
   <div class="section">
-    <h2>一、错误分类分布（Error Taxonomy）</h2>
+    <h2>共性根因聚类（Root Cause Clusters，共 {len(clusters)} 簇）</h2>
+    <table>
+      <thead><tr><th>共性根因</th><th class="num">条数</th><th>流量口径</th><th>修复落点</th><th>直达样本</th></tr></thead>
+      <tbody>{''.join(cluster_rows) if cluster_rows else '<tr><td colspan="5" class="muted">本次窗口无异常命中</td></tr>'}</tbody>
+    </table>
+  </div>
+
+  <div class="section">
+    <h2>错误分类分布（Error Taxonomy）</h2>
     <table>
       <thead><tr><th>错误类型</th><th class="num">条数</th><th>占比</th><th>严重度</th><th>主要修复落点</th></tr></thead>
       <tbody>{''.join(cat_rows) if cat_rows else '<tr><td colspan="5" class="muted">本次窗口无异常命中</td></tr>'}</tbody>
@@ -827,27 +1475,31 @@ def render_html_report(results: list[dict[str, Any]], taxonomy: dict[str, Any], 
   </div>
 
   <div class="section">
-    <h2>二、异常轨迹逐条诊断（共 {len(issues)} 条）</h2>
+    <h2>异常轨迹逐条诊断（共 {len(issues)} 条）</h2>
     {''.join(issue_cards) if issue_cards else '<p class="muted">本次窗口内无异常轨迹。</p>'}
   </div>
 
   <div class="section">
     <h2>
-      <span>三、全部抽检明细（共 {total} 条）</span>
+      <span>全部抽检明细（共 {total} 条）</span>
       <span class="filter-btns">
         <button class="active" onclick="filterRows('all', this)">全部 ({total})</button>
         <button onclick="filterRows('issue', this)">只看异常 ({len(issues)})</button>
         <button onclick="filterRows('ok', this)">只看正常 ({ok_count})</button>
+        <button onclick="filterRows('T0_EXPLICIT_ISSUE', this)">T0 显性</button>
+        <button onclick="filterRows('T1_USER_CHAT', this)">T1 对话</button>
+        <button onclick="filterRows('T2_COMPLEX_OR_SPECIAL', this)">T2 复杂</button>
+        <button onclick="filterRows('T3_PAGE_BASELINE', this)">T3 基线</button>
       </span>
     </h2>
     <table>
-      <thead><tr><th>时间</th><th>用户</th><th>输入摘要</th><th>调用工具</th><th class="num">耗时</th><th>判定结果</th><th>Trace 链接</th></tr></thead>
+      <thead><tr><th>时间</th><th>分桶 / 用户</th><th>输入摘要</th><th>调用工具</th><th class="num">耗时</th><th>判定结果</th><th>Trace 链接</th></tr></thead>
       <tbody id="all-tbody">{''.join(all_rows)}</tbody>
     </table>
   </div>
 
   <div class="footer">
-    Generated by <code>agent-trace-rca</code>
+    Generated by <code>agent-trace-rca ({SCRIPT_VERSION})</code>
   </div>
 </div>
 <script>
@@ -856,7 +1508,14 @@ function filterRows(mode, btn) {{
   btn.classList.add('active');
   document.querySelectorAll('#all-tbody tr').forEach(tr => {{
     const isIssue = tr.getAttribute('data-issue') === '1';
-    tr.style.display = (mode === 'all' || (mode === 'issue' && isIssue) || (mode === 'ok' && !isIssue)) ? '' : 'none';
+    const bucket = tr.getAttribute('data-bucket') || '';
+    const show = (
+      mode === 'all' ||
+      (mode === 'issue' && isIssue) ||
+      (mode === 'ok' && !isIssue) ||
+      (mode === bucket)
+    );
+    tr.style.display = show ? '' : 'none';
   }});
 }}
 </script>
@@ -864,12 +1523,16 @@ function filterRows(mode, btn) {{
 </html>"""
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="agent-trace-rca: Automated Root Cause Attribution for Langfuse v4 Traces")
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=f"agent-trace-rca ({SCRIPT_VERSION}): Generic Automated RCA for Langfuse v4 Traces")
     parser.add_argument("--env", default="production", help="Langfuse environment filter (empty for all)")
-    parser.add_argument("--root-name", default="", help="Root observation name filter (e.g. agent.ChatService/StreamChat)")
+    parser.add_argument("--root-name", default="", help="Single root observation name filter")
+    parser.add_argument("--root-names", default="", help="Comma-separated root observation names (overrides profile root_names)")
+    parser.add_argument("--profile", type=Path, default=None, help="Optional domain profile JSON (declarative rules/roots/URLs)")
     parser.add_argument("--hours", type=int, default=24, help="Lookback window in hours (default: 24)")
-    parser.add_argument("--limit", type=int, default=30, help="Max traces to sample (default: 30)")
+    parser.add_argument("--limit", type=int, default=40, help="Max high-value traces to sample (default: 40)")
+    parser.add_argument("--max-scan", type=int, default=600, help="Max roots per name to scan in Layer 0 (default: 600)")
+    parser.add_argument("--include-synthetic", action="store_true", help="Include up to 5 synthetic/probe traces in judge budget")
     parser.add_argument("--judge-model", default="", help=f"OpenAI-compatible judge model (default: env or {DEFAULT_JUDGE_MODEL})")
     parser.add_argument("--reasoning-effort", default="low", choices=["none", "low", "medium"], help="Reasoning effort for reasoning models")
     parser.add_argument("--skip-judge", action="store_true", help="Run Layer 1 deterministic rules only (0 token cost)")
@@ -877,20 +1540,40 @@ def main() -> int:
     parser.add_argument("--env-file", type=Path, default=DEFAULT_ENV_PATH, help="Path to .env file")
     parser.add_argument("--taxonomy", type=Path, default=DEFAULT_TAXONOMY_PATH, help="Path to Error Taxonomy JSON")
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Report output directory")
+    parser.add_argument("--report-prefix", default="", help="Report filename suffix after date (default: trace-rca or profile setting)")
     parser.add_argument("--workers", type=int, default=6, help="Concurrent worker threads")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
+    profile = load_profile(args.profile)
     env_vars = load_env_file(args.env_file)
     pk = env_vars.get("LANGFUSE_PUBLIC_KEY") or os.environ.get("LANGFUSE_PUBLIC_KEY", "")
     sk = env_vars.get("LANGFUSE_SECRET_KEY") or os.environ.get("LANGFUSE_SECRET_KEY", "")
-    lf_base = env_vars.get("LANGFUSE_BASE_URL") or os.environ.get("LANGFUSE_BASE_URL", "https://cloud.langfuse.com")
+    lf_base = (
+        env_vars.get("LANGFUSE_PUBLIC_BASE_URL")
+        or os.environ.get("LANGFUSE_PUBLIC_BASE_URL")
+        or profile.get("langfuse_base_url")
+        or env_vars.get("LANGFUSE_BASE_URL")
+        or os.environ.get("LANGFUSE_BASE_URL")
+        or profile.get("default_langfuse_base_url")
+        or "https://cloud.langfuse.com"
+    )
 
     openai_key = env_vars.get("OPENAI_API_KEY") or os.environ.get("OPENAI_API_KEY", "")
     openai_base = env_vars.get("OPENAI_BASE_URL") or os.environ.get("OPENAI_BASE_URL") or DEFAULT_OPENAI_BASE
-    judge_model = args.judge_model or env_vars.get("OPENAI_JUDGE_MODEL") or DEFAULT_JUDGE_MODEL
+    judge_model = args.judge_model or env_vars.get("OPENAI_JUDGE_MODEL") or profile.get("default_judge_model") or DEFAULT_JUDGE_MODEL
 
-    trace_ui_tpl = env_vars.get("TRACE_UI_URL_TEMPLATE") or os.environ.get("TRACE_UI_URL_TEMPLATE") or f"{lf_base.rstrip('/')}/trace/{{trace_id}}"
-    sess_ui_tpl = env_vars.get("SESSION_UI_URL_TEMPLATE") or os.environ.get("SESSION_UI_URL_TEMPLATE") or ""
+    trace_ui_tpl = (
+        env_vars.get("TRACE_UI_URL_TEMPLATE")
+        or os.environ.get("TRACE_UI_URL_TEMPLATE")
+        or profile.get("trace_ui_url_template")
+        or f"{lf_base.rstrip('/')}/trace/{{trace_id}}"
+    )
+    sess_ui_tpl = (
+        env_vars.get("SESSION_UI_URL_TEMPLATE")
+        or os.environ.get("SESSION_UI_URL_TEMPLATE")
+        or profile.get("session_ui_url_template")
+        or ""
+    )
 
     if not pk or not sk:
         print("ERROR: Missing LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY", file=sys.stderr)
@@ -901,13 +1584,41 @@ def main() -> int:
     with args.taxonomy.open("r", encoding="utf-8") as f:
         taxonomy = json.load(f)
 
+    if args.root_names:
+        root_names = [x.strip() for x in args.root_names.split(",") if x.strip()]
+    elif args.root_name:
+        root_names = [args.root_name]
+    else:
+        root_names = list(profile.get("root_names") or [])
+
     lf = LangfuseClient(lf_base, pk, sk)
     since_iso = (datetime.now(timezone.utc) - timedelta(hours=args.hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     t0 = time.time()
-    print(f"[1/4] Fetching up to {args.limit} root observations (env={args.env or 'all'}, hours={args.hours})...")
-    roots = lf.fetch_root_observations(args.env, args.root_name, since_iso, args.limit)
-    print(f"      Fetched {len(roots)} root observations ({time.time()-t0:.1f}s)")
+    print(f"[1/4] Scanning full {args.hours}h roots (env={args.env or 'all'}, limit={args.limit})...")
+    all_roots = lf.fetch_all_root_observations(args.env, root_names, since_iso, max_scan=args.max_scan)
+    if not all_roots:
+        print("      No root observations found in window.")
+        return 0
+    roots, sampling_stats, window_overview = sample_high_value_roots(
+        all_roots,
+        limit=args.limit,
+        latency_threshold=args.latency_threshold,
+        include_synthetic=args.include_synthetic,
+        profile=profile,
+    )
+    print(
+        f"      Scanned {window_overview['total_roots']} roots (real={window_overview['real_user_total']}, "
+        f"synthetic={window_overview['synthetic_total']}, span={window_overview['real_earliest']}~{window_overview['real_latest']}, {time.time()-t0:.1f}s)"
+    )
+    print(
+        f"      Selected {len(roots)}: "
+        f"T0={sampling_stats['T0_EXPLICIT_ISSUE']['sampled']}/{sampling_stats['T0_EXPLICIT_ISSUE']['pool']} | "
+        f"T1={sampling_stats['T1_USER_CHAT']['sampled']}/{sampling_stats['T1_USER_CHAT']['pool']} | "
+        f"T2={sampling_stats['T2_COMPLEX_OR_SPECIAL']['sampled']}/{sampling_stats['T2_COMPLEX_OR_SPECIAL']['pool']} | "
+        f"T3={sampling_stats['T3_PAGE_BASELINE']['sampled']}/{sampling_stats['T3_PAGE_BASELINE']['pool']} | "
+        f"T4={sampling_stats['T4_SYNTHETIC_CHECK']['sampled']}/{sampling_stats['T4_SYNTHETIC_CHECK']['pool']}"
+    )
     if not roots:
         return 0
 
@@ -923,7 +1634,7 @@ def main() -> int:
             except Exception as e:
                 print(f"      WARN subtree fetch failed tid={r['traceId'][:10]}: {e}", file=sys.stderr)
                 obs = [r]
-            digests.append(build_trace_digest(r, obs))
+            digests.append(build_trace_digest(r, obs, profile=profile))
     digests.sort(key=lambda d: d.get("start_time") or "", reverse=True)
     print(f"      Subtrees ready ({time.time()-t1:.1f}s)")
 
@@ -932,11 +1643,11 @@ def main() -> int:
     judge = None if args.skip_judge or not openai_key else OpenAIJudge(openai_key, openai_base, judge_model, reasoning_effort=args.reasoning_effort)
 
     def eval_one(d: dict[str, Any]) -> dict[str, Any]:
-        l1 = run_layer1_rules(d, latency_threshold=args.latency_threshold)
+        l1 = run_layer1_rules(d, latency_threshold=args.latency_threshold, profile=profile)
         l2 = None
-        if judge and d.get("outcome") == "ok" and d.get("final_output"):
+        if judge and (d.get("outcome") or "").lower() == "ok" and d.get("final_output"):
             try:
-                l2 = judge.judge_trace(taxonomy, d, l1)
+                l2 = judge.judge_trace(taxonomy, d, l1, profile=profile)
             except Exception as e:
                 print(f"      WARN judge failed tid={d['trace_id'][:10]}: {e}", file=sys.stderr)
         return merge_attribution(d, l1, l2)
@@ -949,27 +1660,89 @@ def main() -> int:
 
     today_str = datetime.now().strftime("%Y-%m-%d")
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    html_path = args.out_dir / f"{today_str}-trace-rca.html"
-    json_path = args.out_dir / f"{today_str}-trace-rca.json"
+    prefix = args.report_prefix or profile.get("report_prefix") or "trace-rca"
+    html_path = args.out_dir / f"{today_str}-{prefix}.html"
+    json_path = args.out_dir / f"{today_str}-{prefix}.json"
 
     meta = {
+        "script_version": SCRIPT_VERSION,
+        "sampling_strategy": "stratified_high_value_v1",
+        "report_title": profile.get("report_title") or "AI Agent 自动评测与轨迹归因报告",
         "report_date": today_str,
         "env": args.env,
         "hours": args.hours,
         "since_iso": since_iso,
         "judge_model": "SKIP" if not judge else judge_model,
+        "reasoning_effort": args.reasoning_effort,
+        "taxonomy_version": taxonomy.get("version", "v1"),
         "trace_ui_url_template": trace_ui_tpl,
         "session_ui_url_template": sess_ui_tpl,
     }
 
-    html_path.write_text(render_html_report(results, taxonomy, meta), encoding="utf-8")
-    json_path.write_text(json.dumps({"meta": meta, "results": results}, ensure_ascii=False, indent=2), encoding="utf-8")
-
+    cat_map = {c["id"]: c["name"] for c in taxonomy["categories"]}
     issues = [r for r in results if r["has_issue"]]
-    print(f"\n[4/4] Report generated:")
+    clusters = build_root_cause_clusters(issues, cat_map, profile)
+
+    sampling_buckets: list[dict[str, Any]] = []
+    for b_id in ("T0_EXPLICIT_ISSUE", "T1_USER_CHAT", "T2_COMPLEX_OR_SPECIAL", "T3_PAGE_BASELINE", "T4_SYNTHETIC_CHECK"):
+        st = sampling_stats[b_id]
+        b_res = [r for r in results if r.get("sampling_bucket") == b_id]
+        b_iss = [r for r in b_res if r["has_issue"]]
+        sevs = Counter(r["severity"] for r in b_iss)
+        sev_summary = " / ".join(f"{k}×{sevs[k]}" for k in ("P0", "P1", "P2") if sevs.get(k)) if b_iss else ""
+        sampling_buckets.append({
+            "bucket": b_id,
+            "pool": st["pool"],
+            "sampled": st["sampled"],
+            "issues": len(b_iss),
+            "issue_rate_pct": round(len(b_iss) / len(b_res) * 100, 1) if b_res else 0.0,
+            "severity_summary": sev_summary,
+        })
+
+    summary = {
+        "total": len(results),
+        "issues": len(issues),
+        "issue_rate_pct": round(len(issues) / len(results) * 100, 1) if results else 0.0,
+    }
+
+    html_path.write_text(
+        render_html_report(results, taxonomy, meta, window_overview=window_overview, sampling_buckets=sampling_buckets, profile=profile),
+        encoding="utf-8",
+    )
+    json_path.write_text(
+        json.dumps(
+            {
+                "meta": meta,
+                "window_overview": window_overview,
+                "sampling_buckets": sampling_buckets,
+                "summary": summary,
+                "clusters": clusters,
+                "results": results,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    cats = Counter(r["primary_category"] for r in issues)
+    print(f"\n[4/4] Reports generated ({SCRIPT_VERSION}):")
     print(f"  HTML: {html_path}")
     print(f"  JSON: {json_path}")
-    print(f"  Total: {len(results)} | Issues: {len(issues)} ({len(issues)/len(results)*100:.1f}%) | Healthy: {len(results)-len(issues)}")
+    print(
+        f"  Full-window overview: real={window_overview['real_user_total']} "
+        f"(explicit={window_overview['real_user_explicit_issues']}/{window_overview['real_user_explicit_rate_pct']}%) | "
+        f"synthetic={window_overview['synthetic_total']} (explicit={window_overview['synthetic_explicit_issues']})"
+    )
+    print(
+        "  Buckets: "
+        + " | ".join(
+            f"{BUCKET_META[b['bucket']]['short']} {b['issues']}/{b['sampled']}({b['issue_rate_pct']}%)"
+            for b in sampling_buckets if b["sampled"] > 0
+        )
+    )
+    print(f"  Total sampled: {len(results)} | Issues: {len(issues)} | Healthy: {len(results)-len(issues)}")
+    print(f"  Categories: {dict(cats)}")
     return 0
 
 

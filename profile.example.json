@@ -1,0 +1,60 @@
+{
+  "name": "example_demo",
+  "report_title": "Demo AI Agent 自动评测与轨迹归因报告",
+  "report_prefix": "demo-rca",
+  "root_names": [
+    "chat",
+    "chat_assistant"
+  ],
+  "synthetic_users": [
+    "prodcheck",
+    "healthcheck",
+    "smoke"
+  ],
+  "synthetic_prefixes": [
+    "smoke_",
+    "eval_",
+    "qa_"
+  ],
+  "special_root_keywords": [
+    "billing",
+    "refund"
+  ],
+  "baseline_page_names": [
+    "HOME_OVERVIEW"
+  ],
+  "slow_warn_threshold": 6.0,
+  "context_preview_prefixes": [
+    "account:",
+    "recent_orders:"
+  ],
+  "domain_rules": [
+    "仅在存在明确数值矛盾、日期错查或工具空触发时判 has_issue=true。",
+    "对于常规条件式建议（例如“如果你计划做 X，可以先确认 Y”），不判为 DATA_HALLUCINATION。"
+  ],
+  "output_regex_rules": [
+    {
+      "id": "score_percent_misuse_demo",
+      "category": "DATA_HALLUCINATION",
+      "severity": "P2",
+      "span_name": "answer_llm",
+      "require_substring": "%",
+      "patterns": [
+        "\\b(?:Credit Score|Risk Score)\\s*(?:was|is|at|:|=)?\\s*\\*{0,2}\\d{1,3}\\s*%\\*{0,2}"
+      ],
+      "exclude_before_regex": "(?:by|up|down|rose|fell|increased|decreased)\\s*$",
+      "causal_template": "分制指标被误写为百分比（%），命中原文：{hits}。",
+      "actionable_fix": "在 System Prompt 中明确分制指标不可加百分号。",
+      "dedup_judge_keywords": ["%", "百分比", "百分号"]
+    }
+  ],
+  "cluster_rules": [
+    {
+      "key": "SCORE_PERCENT_MISUSE",
+      "category": "DATA_HALLUCINATION",
+      "chain_keywords": ["百分比", "%", "百分号"],
+      "title": "分制指标误写为百分比（%）",
+      "desc": "回答把分制指标错误加上了百分号，易与比例指标混淆。"
+    }
+  ]
+}

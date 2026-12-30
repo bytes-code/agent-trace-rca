@@ -1,0 +1,58 @@
+{
+  "version": "v1.0-example",
+  "description": "100% 合成示例黄金考卷（不含任何真实用户数据），演示 golden_eval.py 如何做 TPR/TNR 回归门禁。",
+  "cases": [
+    {
+      "case_id": "DEMO_01_score_pct_positive",
+      "polarity": "positive",
+      "note": "正例：Credit Score 误写成 85%，声明式正则硬规则必须命中 DATA_HALLUCINATION",
+      "check_layer": "both",
+      "expected": {
+        "has_issue": true,
+        "primary_category": "DATA_HALLUCINATION",
+        "must_include_categories": ["DATA_HALLUCINATION"],
+        "forbidden_categories": []
+      },
+      "digest": {
+        "trace_id": "demo-trace-0001",
+        "root_id": "demo-root-0001",
+        "root_name": "chat",
+        "user_id": "demo_user_1",
+        "session_id": "demo_sess_1",
+        "start_time": "2026-12-30T01:00:00Z",
+        "latency_s": 2.4,
+        "outcome": "ok",
+        "status_message": "",
+        "question": "What is my credit score?",
+        "final_output": "Your Credit Score is **85%** today.",
+        "spans": []
+      }
+    },
+    {
+      "case_id": "DEMO_02_healthy_negative",
+      "polarity": "negative",
+      "note": "负例：正常回答且耗时低于阈值，Layer 1 不得误杀",
+      "check_layer": "both",
+      "expected": {
+        "has_issue": false,
+        "primary_category": "OK",
+        "must_include_categories": [],
+        "forbidden_categories": ["DATA_HALLUCINATION", "HIGH_LATENCY_BOTTLENECK"]
+      },
+      "digest": {
+        "trace_id": "demo-trace-0002",
+        "root_id": "demo-root-0002",
+        "root_name": "chat",
+        "user_id": "demo_user_2",
+        "session_id": "demo_sess_2",
+        "start_time": "2026-12-30T02:00:00Z",
+        "latency_s": 2.1,
+        "outcome": "ok",
+        "status_message": "",
+        "question": "What is my credit score?",
+        "final_output": "Your Credit Score is 85, and your on-time payment rate is 98%.",
+        "spans": []
+      }
+    }
+  ]
+}
