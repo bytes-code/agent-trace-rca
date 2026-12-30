@@ -1,51 +1,81 @@
 # agent-trace-rca
 
-基于 **Langfuse v4** 的通用 AI Agent 自动化轨迹评测与根因归因（Root Cause Attribution, RCA）引擎（当前版本：**V1.5**）。
+**Catch AI Agent failures that return `HTTP 200 OK` — before your users churn.**
 
-**核心目标**：面向任意 AI Agent 项目，把线上「看似 HTTP 200 OK 的静默失败」从海量 Trace 中高价值抽样、自动揪出、精准定位到首个出错节点（Span）、因果链与修复落点，并通过**黄金考卷校准门禁（TPR / TNR）**保证归因系统自身越迭代越准。
+Zero-dependency, production-grade **Root Cause Attribution (RCA)** & **Anti-Bias Evaluation** engine for **Langfuse v4** traces (Python 3.10+ standard library only).
+
+[English](README.md) | [简体中文](README.zh-CN.md)
 
 ---
 
-## 一、四层漏斗架构（V1.5，零外部依赖，Python 3.10+ 标准库）
+![agent-trace-rca Overview Dashboard](docs/assets/demo-overview.png)
+
+## Why `agent-trace-rca`?
+
+Standard APM says your AI Agent is **99.9% green (`HTTP 200 OK`)** while users are silently hit by:
+- Refund / metric hallucinations that contradict tool outputs
+- Wrong tool arguments (e.g., querying `2026-12` when the user asked for *last month*)
+- Duplicate identical tool loops burning latency and tokens
+- Sycophancy flipping real account entitlements under user pushback
+
+Yet naive LLM-as-a-Judge scripts fail in production for 3 predictable reasons:
+
+| Pain Point | Naive "Latest N + Send All to GPT" | `agent-trace-rca` 4-Layer Funnel |
+| :--- | :--- | :--- |
+| **Sampling Bias** | Grabs latest 40 traces -> misses overnight chats, gets flooded by 1 user refreshing or synthetic healthchecks | **Layer 0 (0 Token)**: Paginates full window for unbiased KPIs, isolates synthetic probes (`T4`), stratifies budget across `T0 -> T1 -> T2 -> T3` |
+| **Cost & Noise** | Pays LLM tokens to detect timeouts, empty outputs, duplicate tool loops, or regex-able defects | **Layer 1 (0 Token)**: Deterministic code rules + zero-code declarative Profile regex rules catch hard & repetitive bugs with 100% stability |
+| **Prompt Drift / Regressions** | Tweaking judge prompts fixes today's false positive while silently breaking last week's P0 detection | **Golden Calibration Gate (`golden_eval.py`)**: Offline replay quantifies **TPR** (recall) & **TNR** (anti-false-positive) before shipping changes |
+| **Deployment Friction** | Heavy SDK/framework lock-in and hardcoded business logic | **Zero external dependencies** (Python 3.10+ stdlib) + `--profile` / `--taxonomy` cleanly separate private business rules from the generic engine |
+
+---
+
+## 60-Second Zero-Key Demo (No Langfuse or OpenAI Key Needed)
+
+Experience the full 4-layer RCA funnel and interactive HTML report locally in **under 3 seconds**:
+
+```bash
+git clone https://github.com/bytes-code/agent-trace-rca.git
+cd agent-trace-rca
+python3 trace_rca.py --demo
+# Open reports/demo-trace-rca.html in your browser
+```
+
+### What It Catches (Example: Silent `HTTP 200 OK` Refund Hallucination)
+
+Every flagged trace pinpoints the **first failing span**, **causal chain**, **remediation target** (`system_prompt` / `tool_schema` / `backend_code` / `client_ux`), and embeds the full conversation & tool I/O replay:
+
+![Silent P0 Refund Hallucination Trace Replay](docs/assets/demo-trace-replay.png)
+
+---
+
+## Four-Layer Architecture (`V1.5`)
 
 ```mermaid
 flowchart TD
-    A["Layer 0: Langfuse v4 翻页全量体检 + 五档高价值分层抽样 (0 Token)<br/>无偏全量大盘 + 剥离巡检流量(T4)<br/>T0显性出事(100%) → T1主动对话(优先100%) → T2复杂路径 → T3去重分时段基线"] --> B["Layer 1: 确定性代码硬规则 (0 Token, 100% 稳定)<br/>超时 / 分级取消 / 工具报错 / 空或重复输出 / 同参重复调工具 / 高延迟<br/>+ Profile 声明式业务正则硬规则"]
-    B --> C["Layer 2: 单 AI 轨迹级 RCA 裁判 (1 Trace = 1 Call)<br/>加载可配置 Taxonomy + Domain Rules<br/>定位 first_failure_span + causal_chain + remediation_target<br/>内置防重复上报 Layer 1 兜底"]
-    C --> D["Layer 3: 防抽偏分桶报告 + 共性根因聚类<br/>HTML(全量无偏大盘 / 分桶独立异常率漏斗 / 巡检体检栏 / 根因聚类 / 完整回放) + JSON"]
-    E["Golden Calibration Gate (golden_eval.py)<br/>离线脱敏考卷重放 → 量化 TPR(防漏报) / TNR(防误报) 门禁"] -. 每次改规则/Prompt必跑 .-> B
+    A["Layer 0: Full-Window Scan & Stratified Sampling (0 Token)<br/>Unbiased full-window KPIs + Synthetic probe isolation (T4)<br/>T0 Explicit Issues (100%) -> T1 Active User Chats -> T2 Complex Paths -> T3 Time-Balanced Baseline"] --> B["Layer 1: Deterministic Hard Rules (0 Token, 100% Stable)<br/>Timeouts / tiered cancels / tool errors / empty or duplicate output / duplicate identical tool calls / high latency<br/>+ Declarative Profile Regex Rules"]
+    B --> C["Layer 2: Single-Call Trace RCA Judge (1 Trace = 1 Call)<br/>Configurable Error Taxonomy + Domain Rules<br/>Pinpoints first_failure_span + causal_chain + remediation_target<br/>Built-in anti-duplication against Layer 1"]
+    C --> D["Layer 3: Anti-Bias HTML & JSON Reports<br/>Unbiased window KPIs / Per-bucket issue rates / Synthetic health bar / Root-cause clusters / Full replay"]
+    E["Golden Calibration Gate (golden_eval.py)<br/>Offline golden set replay -> Quantifies TPR / TNR"] -. Run on every rule/prompt change .-> B
 ```
 
 ---
 
-## 二、核心设计特性（通用内核与业务配置彻底解耦）
+## Run on Your Own Langfuse v4 Production Traces
 
-- **零外部依赖**：纯 Python 3.10+ 标准库，易于集成到任意定时巡检或 CI/CD。
-- **高价值分层抽样 + 防抽偏双层口径**：
-  - 彻底告别「按时间倒序硬截最新 N 条」（漏夜间对话、被单用户刷页和测试探活占坑）；
-  - 先用 0 Token 翻页扫全整个时间窗口产出无偏大盘，再把有限 AI 裁判预算 100% 留给高价值真实用户轨迹，并在报告里分桶呈现各桶独立异常率。
-- **配置驱动的通用内核（`--profile` + `--taxonomy`）**：
-  - 业务私有域名、根 Trace 名称、合成探活账号识别、业务口径卡（`domain_rules`）、确定性正则硬规则（`output_regex_rules`）、共性聚类规则（`cluster_rules`）全部放在独立 JSON Profile 中；
-  - 接入新 AI Agent 项目无需改核心代码，新增一个私有 Profile 即可运行。
-- **黄金考卷校准门禁（`golden_eval.py`）**：
-  - 每次修改规则、分类表或裁判 Prompt 后离线重放考卷，量化校验 **TPR（正例检出率 / 防漏报）** 与 **TNR（负例通过率 / 防误报）**，防止「修好今天误报、反弹历史误报」。
+### 1. Configure read-only credentials
 
----
-
-## 三、快速开始
-
-### 1. 配置环境变量
 ```bash
 cp .env.example .env
+# Fill in LANGFUSE_BASE_URL, LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY, and OPENAI_API_KEY
 ```
-填入只读 `LANGFUSE_BASE_URL` / `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` 与 `OPENAI_API_KEY`。
 
-### 2. 运行自动归因
+### 2. Run automated RCA
+
 ```bash
-# 使用通用默认配置跑近 24h 高价值分层抽样（最多 40 条）
+# Scan last 24h and sample up to 40 highest-value traces
 python3 trace_rca.py --env production --hours 24 --limit 40
 
-# 挂载自定义业务 Profile 与 Error Taxonomy（私有数据与通用内核彻底分离）
+# Mount your private business Profile & Taxonomy (zero code edits to the engine)
 python3 trace_rca.py \
   --env production \
   --profile /path/to/my_project_profile.json \
@@ -53,32 +83,34 @@ python3 trace_rca.py \
   --out-dir /path/to/reports \
   --hours 24 --limit 40
 
-# 仅跑 Layer 1 硬规则（0 Token）
+# Layer 1 deterministic rules only (0 Token cost)
 python3 trace_rca.py --env production --skip-judge
 ```
 
-### 3. 运行黄金考卷校准门禁 & 单元测试
+### 3. Run Golden Calibration Gate & Unit Tests
+
 ```bash
-# 运行核心单元测试（纯离线，0 Token）
+# Offline unit tests (0 Token)
 python3 -m unittest test_trace_rca.py -v
 
-# 运行黄金考卷校准（--layer1-only 为 0 Token 秒跑；去掉参数则跑全链路真裁判）
+# Golden Calibration Gate (--layer1-only for 0-token CI; omit flag for full LLM judge replay)
 python3 golden_eval.py --golden golden_cases.example.json --profile profile.example.json --layer1-only
 ```
 
 ---
 
-## 四、文件清单
+## Project Structure
 
-| 文件 | 作用 |
-| --- | --- |
-| `trace_rca.py` | 通用四层漏斗归因主引擎（V1.5：全量翻页 + 高价值分层抽样 + 声明式硬规则 + 裁判 + 聚类报告） |
-| `golden_eval.py` | 通用黄金考卷离线校准门禁（输出 TPR / TNR） |
-| `taxonomy.example.json` | 通用 AI Agent 9 类错误分类考纲示例（v1.5） |
-| `profile.example.json` | 业务 Profile 声明式配置示例（零业务隐私） |
-| `golden_cases.example.json` | 100% 合成脱敏黄金考卷示例 |
-| `test_trace_rca.py` | 通用内核离线单元测试套件 |
-| `docs/evolution_log.md` | 通用归因引擎演进日志与架构决策记录 |
+| File | Purpose |
+| :--- | :--- |
+| `trace_rca.py` | Generic 4-layer RCA engine (`V1.5`): full-window scan, stratified sampling, Layer 1 rules, LLM judge, HTML/JSON reports, and `--demo` mode |
+| `golden_eval.py` | Offline Golden Calibration Gate reporting **TPR** (recall) and **TNR** (specificity) |
+| `demo_traces.example.json` | 100% synthetic multi-bucket production-like trace dataset powering `--demo` |
+| `taxonomy.example.json` | Configurable 9-category AI Agent Error Taxonomy (`v1.5`) |
+| `profile.example.json` | Declarative business Profile template (root names, synthetic filters, regex rules, clustering rules) |
+| `golden_cases.example.json` | Synthetic golden test cases example |
+| `test_trace_rca.py` | Offline unit test suite |
+| `docs/evolution_log.md` | Architecture evolution log & design decisions |
 
 ---
 

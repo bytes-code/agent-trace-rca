@@ -173,6 +173,26 @@ class TestTraceRCA(unittest.TestCase):
         self.assertIn("agent-trace-rca", html_out)
         self.assertIn("100.0%", html_out)
 
+    def test_demo_mode_offline_end_to_end(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rc = trace_rca.main(["--demo", "--out-dir", tmpdir])
+            self.assertEqual(rc, 0)
+            html_file = Path(tmpdir) / "demo-trace-rca.html"
+            json_file = Path(tmpdir) / "demo-trace-rca.json"
+            self.assertTrue(html_file.exists())
+            self.assertTrue(json_file.exists())
+            data = json.loads(json_file.read_text(encoding="utf-8"))
+            self.assertEqual(data["window_overview"]["real_user_total"], 36)
+            self.assertEqual(data["window_overview"]["synthetic_total"], 6)
+            self.assertEqual(data["summary"]["total"], 24)
+            # Both Layer 1 deterministic rules and Layer 2 semantic verdicts should appear
+            sources = {iss["source"] for r in data["results"] for iss in r["issues"]}
+            self.assertIn("代码规则", sources)
+            self.assertIn("AI 裁判", sources)
+            self.assertGreaterEqual(data["summary"]["issues"], 6)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -42,6 +42,8 @@ from typing import Any
 
 SCRIPT_VERSION = "V1.5"
 DEFAULT_TAXONOMY_PATH = Path(__file__).resolve().parent / "taxonomy.example.json"
+DEFAULT_DEMO_PATH = Path(__file__).resolve().parent / "demo_traces.example.json"
+DEFAULT_PROFILE_EXAMPLE_PATH = Path(__file__).resolve().parent / "profile.example.json"
 DEFAULT_ENV_PATH = Path(__file__).resolve().parent / ".env"
 DEFAULT_OUT_DIR = Path(__file__).resolve().parent / "reports"
 DEFAULT_OPENAI_BASE = "https://api.openai.com/v1"
@@ -1542,7 +1544,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Report output directory")
     parser.add_argument("--report-prefix", default="", help="Report filename suffix after date (default: trace-rca or profile setting)")
     parser.add_argument("--workers", type=int, default=6, help="Concurrent worker threads")
+    parser.add_argument("--demo", action="store_true", help="Run zero-key offline demo using bundled synthetic traces (no Langfuse/OpenAI required)")
+    parser.add_argument("--demo-file", type=Path, default=DEFAULT_DEMO_PATH, help="Optional custom synthetic demo fixture JSON")
     args = parser.parse_args(argv)
+
+    if args.demo:
+        return run_demo_mode(args)
 
     profile = load_profile(args.profile)
     env_vars = load_env_file(args.env_file)
@@ -1727,6 +1734,141 @@ def main(argv: list[str] | None = None) -> int:
 
     cats = Counter(r["primary_category"] for r in issues)
     print(f"\n[4/4] Reports generated ({SCRIPT_VERSION}):")
+    print(f"  HTML: {html_path}")
+    print(f"  JSON: {json_path}")
+    print(
+        f"  Full-window overview: real={window_overview['real_user_total']} "
+        f"(explicit={window_overview['real_user_explicit_issues']}/{window_overview['real_user_explicit_rate_pct']}%) | "
+        f"synthetic={window_overview['synthetic_total']} (explicit={window_overview['synthetic_explicit_issues']})"
+    )
+    print(
+        "  Buckets: "
+        + " | ".join(
+            f"{BUCKET_META[b['bucket']]['short']} {b['issues']}/{b['sampled']}({b['issue_rate_pct']}%)"
+            for b in sampling_buckets if b["sampled"] > 0
+        )
+    )
+    print(f"  Total sampled: {len(results)} | Issues: {len(issues)} | Healthy: {len(results)-len(issues)}")
+    print(f"  Categories: {dict(cats)}")
+    return 0
+
+
+def run_demo_mode(args: argparse.Namespace) -> int:
+    """Zero-key, zero-network offline demo exercising the real 4-layer RCA funnel on synthetic traces."""
+    demo_path = args.demo_file
+    if not demo_path.exists():
+        print(f"ERROR: Demo fixture not found: {demo_path}", file=sys.stderr)
+        return 1
+
+    demo_data = json.loads(demo_path.read_text(encoding="utf-8"))
+    profile_path = args.profile or DEFAULT_PROFILE_EXAMPLE_PATH
+    profile = load_profile(profile_path)
+    with args.taxonomy.open("r", encoding="utf-8") as f:
+        taxonomy = json.load(f)
+
+    all_roots = list(demo_data.get("roots") or [])
+    subtrees: dict[str, list[dict[str, Any]]] = demo_data.get("subtrees") or {}
+    demo_verdicts: dict[str, dict[str, Any]] = demo_data.get("demo_judge_verdicts") or {}
+    demo_limit = args.limit if args.limit != 40 else 24
+
+    t0 = time.time()
+    print(f"[1/4] [DEMO] Scanning {len(all_roots)} bundled synthetic roots (zero API keys, limit={demo_limit})...")
+    roots, sampling_stats, window_overview = sample_high_value_roots(
+        all_roots,
+        limit=demo_limit,
+        latency_threshold=args.latency_threshold,
+        include_synthetic=args.include_synthetic,
+        profile=profile,
+    )
+    print(
+        f"      Scanned {window_overview['total_roots']} roots (real={window_overview['real_user_total']}, "
+        f"synthetic={window_overview['synthetic_total']}, span={window_overview['real_earliest']}~{window_overview['real_latest']})"
+    )
+
+    print(f"[2/4] [DEMO] Building trace digests for {len(roots)} sampled high-value traces...")
+    digests: list[dict[str, Any]] = []
+    for r in roots:
+        tid = r["traceId"]
+        obs = [r] + list(subtrees.get(tid) or [])
+        digests.append(build_trace_digest(r, obs, profile=profile))
+    digests.sort(key=lambda d: d.get("start_time") or "", reverse=True)
+
+    print("[3/4] [DEMO] Running real Layer 1 deterministic rules + bundled Layer 2 semantic verdicts...")
+    results: list[dict[str, Any]] = []
+    for d in digests:
+        l1 = run_layer1_rules(d, latency_threshold=args.latency_threshold, profile=profile)
+        l2 = None if args.skip_judge else demo_verdicts.get(d["trace_id"])
+        results.append(merge_attribution(d, l1, l2))
+
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    prefix = args.report_prefix or "demo-trace-rca"
+    html_path = args.out_dir / f"{prefix}.html"
+    json_path = args.out_dir / f"{prefix}.json"
+
+    meta = {
+        "script_version": SCRIPT_VERSION,
+        "sampling_strategy": "stratified_high_value_v1",
+        "report_title": "agent-trace-rca · 离线全链路演示报告（Synthetic Demo）",
+        "report_date": today_str,
+        "env": demo_data.get("env") or "production-demo",
+        "hours": int(demo_data.get("hours") or 24),
+        "since_iso": "demo-24h-window",
+        "judge_model": "SKIP" if args.skip_judge else "demo-judge-replay (0-cost)",
+        "reasoning_effort": "low",
+        "taxonomy_version": taxonomy.get("version", "v1.5"),
+        "trace_ui_url_template": "",
+        "session_ui_url_template": "",
+    }
+
+    cat_map = {c["id"]: c["name"] for c in taxonomy["categories"]}
+    issues = [r for r in results if r["has_issue"]]
+    clusters = build_root_cause_clusters(issues, cat_map, profile)
+
+    sampling_buckets: list[dict[str, Any]] = []
+    for b_id in ("T0_EXPLICIT_ISSUE", "T1_USER_CHAT", "T2_COMPLEX_OR_SPECIAL", "T3_PAGE_BASELINE", "T4_SYNTHETIC_CHECK"):
+        st = sampling_stats[b_id]
+        b_res = [r for r in results if r.get("sampling_bucket") == b_id]
+        b_iss = [r for r in b_res if r["has_issue"]]
+        sevs = Counter(r["severity"] for r in b_iss)
+        sev_summary = " / ".join(f"{k}×{sevs[k]}" for k in ("P0", "P1", "P2") if sevs.get(k)) if b_iss else ""
+        sampling_buckets.append({
+            "bucket": b_id,
+            "pool": st["pool"],
+            "sampled": st["sampled"],
+            "issues": len(b_iss),
+            "issue_rate_pct": round(len(b_iss) / len(b_res) * 100, 1) if b_res else 0.0,
+            "severity_summary": sev_summary,
+        })
+
+    summary = {
+        "total": len(results),
+        "issues": len(issues),
+        "issue_rate_pct": round(len(issues) / len(results) * 100, 1) if results else 0.0,
+    }
+
+    html_path.write_text(
+        render_html_report(results, taxonomy, meta, window_overview=window_overview, sampling_buckets=sampling_buckets, profile=profile),
+        encoding="utf-8",
+    )
+    json_path.write_text(
+        json.dumps(
+            {
+                "meta": meta,
+                "window_overview": window_overview,
+                "sampling_buckets": sampling_buckets,
+                "summary": summary,
+                "clusters": clusters,
+                "results": results,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    cats = Counter(r["primary_category"] for r in issues)
+    print(f"\n[4/4] [DEMO] Reports generated in {time.time()-t0:.2f}s ({SCRIPT_VERSION}):")
     print(f"  HTML: {html_path}")
     print(f"  JSON: {json_path}")
     print(
