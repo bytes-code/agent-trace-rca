@@ -7,6 +7,13 @@
 
 ## 演进记录
 
+### 2026-12-31 · V1.5.2（分层抽样预算硬守门 + 先推理后定罪裁判 + 测试流量中缀识别）
+- **核心引擎局部修复（100% 业务无关、配置驱动）**：
+  1. **修复 Layer 0 T2 分桶预算超支缺陷**：`sample_high_value_roots()` 中 T2 配额增加 `rem` 硬上限截断（`min(len(pool_t2), rem, max(4, rem // 2))`），杜绝 T0/T1 用满配额后仍多抽 4 条超出 `--limit` 预算的问题；
+  2. **修复 Layer 2 裁判「先定罪后推理自打脸」缺陷**：将裁判输出 JSON Schema 升级为 **Reasoning-First**（先输出 `reasoning` 逐项核对证据，再输出 `has_issue` / 分类结论），并在 `merge_attribution()` 增加纯结构化的自矛盾守卫（仅当 `has_issue=true` 但 `remediation_target="none"` 且 `actionable_fix` 为空时过滤，并写入可观测字段 `judge_dropped_reason="self_contradictory"`，同时透传 `judge_reasoning` 供审计）；
+  3. **增强测试/巡检流量隔离能力（含向后兼容行为变更说明）**：`classify_traffic_type()` 新增 `synthetic_substrings` 配置与 `list[str]` 类型校验。**行为变更**：当 Profile 未配置 `synthetic_substrings` 时，默认启用低误杀中缀集合（`-smoke`/`_smoke`/`-canary`/`_canary`/`smoketest`/`healthcheck`）；若需保留旧版纯精确/前缀行为，可在 Profile 中显式设置 `"synthetic_substrings": []` 覆盖默认值。同步更新 `profile.example.json`。
+- **可复现验证**：新增 4 项单元测试（预算防超支、中缀识别与关闭/类型校验、结构化自矛盾过滤与审计字段、Reasoning-First 兼容与报告渲染），仓库内 `python3 -m unittest test_trace_rca.py -v` 全部 **12 项单元测试（0.004s）** 含离线 `--demo` 端到端与 `golden_cases.example.json`（2/2）校准门禁 100% 通过。
+
 ### 2026-12-30 · V1.5.1（零密钥 `--demo` 一键体验模式 + 高清报告视觉展示 + 双语高转化主页）
 - **体验与传播升级**：
   1. 新增 `python3 trace_rca.py --demo` 离线一键演示模式与 `demo_traces.example.json`（42 条 100% 脱敏合成多桶轨迹，覆盖 T0 显性异常、T1 静默退款幻觉/跨月工具参数错、T2 逢迎矛盾、T3 常规基线去重与 T4 巡检流量隔离），无需任何 Langfuse/OpenAI Key 即可 3 秒跑通真实四层漏斗并输出交互式 HTML/JSON 报告；

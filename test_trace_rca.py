@@ -193,6 +193,148 @@ class TestTraceRCA(unittest.TestCase):
             self.assertIn("AI 裁判", sources)
             self.assertGreaterEqual(data["summary"]["issues"], 6)
 
+    def test_stratified_sampler_never_exceeds_limit_when_t0_fills_budget(self):
+        roots = [
+            # 3 T0 explicit issues
+            {"traceId": f"t0_{i}", "id": f"r0_{i}", "name": "chat", "userId": f"u{i}", "startTime": f"2026-12-30T0{i}:00:00Z", "latency": 10.0, "output": "ans", "input": '{"question":"slow"}'}
+            for i in range(3)
+        ] + [
+            # 2 T1 user chats
+            {"traceId": f"t1_{i}", "id": f"r1_{i}", "name": "chat", "userId": f"c{i}", "startTime": f"2026-12-30T0{i}:30:00Z", "latency": 2.0, "output": "ans", "input": '{"question":"hi"}'}
+            for i in range(2)
+        ] + [
+            # 5 T2 special paths (slow warn 6.5s page_analysis)
+            {"traceId": f"t2_{i}", "id": f"r2_{i}", "name": "chat_page", "userId": f"s{i}", "startTime": f"2026-12-30T0{i}:45:00Z", "latency": 6.5, "output": "ans", "input": '{"page_context":{"page":"HOME"}}'}
+            for i in range(5)
+        ] + [
+            # 5 T3 baseline pages
+            {"traceId": f"t3_{i}", "id": f"r3_{i}", "name": "chat_page", "userId": f"b{i}", "startTime": f"2026-12-30T0{i}:50:00Z", "latency": 2.5, "output": "ans", "input": '{"page_context":{"page":"HOME"}}'}
+            for i in range(5)
+        ]
+        # Budget = 4: T0 takes 3, T1 takes 1 -> rem=0, T2 must NOT overflow budget!
+        selected, stats, _ = trace_rca.sample_high_value_roots(roots, limit=4, latency_threshold=8.5)
+        self.assertEqual(len(selected), 4)
+        self.assertEqual(stats["T0_EXPLICIT_ISSUE"]["sampled"], 3)
+        self.assertEqual(stats["T1_USER_CHAT"]["sampled"], 1)
+        self.assertEqual(stats["T2_COMPLEX_OR_SPECIAL"]["sampled"], 0)
+        self.assertEqual(stats["T3_PAGE_BASELINE"]["sampled"], 0)
+
+        # Budget = 6: T0=3, T1=2 -> rem=1, T2 must be capped at 1 (not 4)!
+        selected6, stats6, _ = trace_rca.sample_high_value_roots(roots, limit=6, latency_threshold=8.5)
+        self.assertEqual(len(selected6), 6)
+        self.assertEqual(stats6["T2_COMPLEX_OR_SPECIAL"]["sampled"], 1)
+
+    def test_classify_traffic_type_substrings(self):
+        # Default substrings catch common smoke/canary markers without matching generic words
+        self.assertEqual(trace_rca.classify_traffic_type("feature-smoke-1230-1"), "synthetic_check")
+        self.assertEqual(trace_rca.classify_traffic_type("u_123", session_id="app_canary_run"), "synthetic_check")
+        self.assertEqual(trace_rca.classify_traffic_type("contest_user"), "real_user")
+        # Profile synthetic_substrings explicitly overrides defaults (empty list opts out cleanly)
+        self.assertEqual(
+            trace_rca.classify_traffic_type("feature-smoke-1230-1", profile={"synthetic_substrings": []}),
+            "real_user",
+        )
+        custom_prof = {"synthetic_substrings": ["-loadtest"]}
+        self.assertEqual(trace_rca.classify_traffic_type("bot-loadtest-09", profile=custom_prof), "synthetic_check")
+        self.assertEqual(trace_rca.classify_traffic_type("feature-smoke-1230-1", profile=custom_prof), "real_user")
+        # Passing a bare string instead of list[str] must fail loudly instead of iterating characters
+        with self.assertRaises(ValueError):
+            trace_rca.classify_traffic_type("normal_user", profile={"synthetic_substrings": "-smoke"})
+
+    def test_merge_attribution_drops_self_contradictory_judge_verdict(self):
+        digest = {
+            "trace_id": "t_self",
+            "root_id": "r_self",
+            "root_name": "chat",
+            "user_id": "u1",
+            "session_id": "s1",
+            "start_time": "2026-12-30T01:00:00Z",
+            "latency_s": 3.0,
+            "outcome": "ok",
+            "status_message": "",
+            "question": "summary",
+            "final_output": "All numbers match.",
+            "spans": [],
+        }
+        contradictory = {
+            "reasoning": "Checked all numbers against tool output; no verifiable error.",
+            "has_issue": True,
+            "severity": "P2",
+            "primary_category": "DATA_HALLUCINATION",
+            "causal_chain": "All numbers match after verification.",
+            "remediation_target": "none",
+            "actionable_fix": "",
+        }
+        merged_clean = trace_rca.merge_attribution(digest, [], contradictory)
+        self.assertFalse(merged_clean["has_issue"])
+        self.assertEqual(merged_clean["issues"], [])
+        self.assertEqual(merged_clean["judge_dropped_reason"], "self_contradictory")
+        self.assertIn("no verifiable error", merged_clean["judge_reasoning"])
+
+        # Real issue with concrete remediation target must NOT be dropped (even if wording mentions negation)
+        valid_issue = {
+            "reasoning": "Score metric was rendered with a percent sign.",
+            "has_issue": True,
+            "severity": "P2",
+            "primary_category": "DATA_HALLUCINATION",
+            "causal_chain": "并非无明确可验证错误：把分制指标误写为百分比。",
+            "remediation_target": "system_prompt",
+            "actionable_fix": "明确禁止加百分号。",
+        }
+        merged_real = trace_rca.merge_attribution(digest, [], valid_issue)
+        self.assertTrue(merged_real["has_issue"])
+        self.assertEqual(merged_real["primary_category"], "DATA_HALLUCINATION")
+        self.assertNotIn("judge_dropped_reason", merged_real)
+
+    def test_judge_reasoning_first_parse_and_report_compatibility(self):
+        taxonomy = json.loads((Path(__file__).parent / "taxonomy.example.json").read_text(encoding="utf-8"))
+        digest = {
+            "trace_id": "t_reason_001",
+            "root_id": "r_reason_001",
+            "root_name": "chat",
+            "user_id": "u_demo",
+            "session_id": "s_demo",
+            "sampling_bucket": "T1_USER_CHAT",
+            "start_time": "2026-12-30T08:00:00Z",
+            "latency_s": 2.4,
+            "outcome": "ok",
+            "status_message": "",
+            "question": "Check my order",
+            "final_output": "Your order was refunded yesterday.",
+            "spans": [],
+        }
+        judge_out = {
+            "reasoning": "Tool returned status=pending, not refunded; final answer fabricated a refund.",
+            "has_issue": True,
+            "severity": "P0",
+            "primary_category": "DATA_HALLUCINATION",
+            "secondary_categories": [],
+            "first_failure_span_id": "r_reason_001",
+            "first_failure_span_name": "answer_llm",
+            "causal_chain": "工具显示订单为待处理，回答却编造了已退款。",
+            "remediation_target": "system_prompt",
+            "actionable_fix": "严格按工具返回状态作答。",
+            "confidence": 0.96,
+        }
+        merged = trace_rca.merge_attribution(digest, [], judge_out)
+        self.assertTrue(merged["has_issue"])
+        self.assertEqual(merged["primary_category"], "DATA_HALLUCINATION")
+        self.assertIn("status=pending", merged["judge_reasoning"])
+        html_out = trace_rca.render_html_report(
+            [merged],
+            taxonomy,
+            {
+                "report_date": "2026-12-31",
+                "env": "production",
+                "hours": 24,
+                "judge_model": "gpt-4o-mini",
+                "trace_ui_url_template": "",
+                "session_ui_url_template": "",
+            },
+        )
+        self.assertIn("t_reason_001"[:8], html_out)
+        self.assertIn("工具显示订单为待处理", html_out)
+
 
 if __name__ == "__main__":
     unittest.main()

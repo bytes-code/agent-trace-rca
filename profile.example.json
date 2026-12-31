@@ -16,6 +16,10 @@
     "eval_",
     "qa_"
   ],
+  "synthetic_substrings": [
+    "-smoke",
+    "_smoke"
+  ],
   "special_root_keywords": [
     "billing",
     "refund"

@@ -40,7 +40,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-SCRIPT_VERSION = "V1.5"
+SCRIPT_VERSION = "V1.5.2"
 DEFAULT_TAXONOMY_PATH = Path(__file__).resolve().parent / "taxonomy.example.json"
 DEFAULT_DEMO_PATH = Path(__file__).resolve().parent / "demo_traces.example.json"
 DEFAULT_PROFILE_EXAMPLE_PATH = Path(__file__).resolve().parent / "profile.example.json"
@@ -51,6 +51,7 @@ DEFAULT_JUDGE_MODEL = "gpt-4o-mini"
 
 DEFAULT_SYNTHETIC_EXACT = {"prodcheck", "healthcheck", "smoke", "smoketest", "eval", "canary", "qa"}
 DEFAULT_SYNTHETIC_PREFIXES = ("prodcheck", "healthcheck", "smoke_", "smoke-", "eval_", "eval-", "test_", "test-", "qa_")
+DEFAULT_SYNTHETIC_SUBSTRINGS = ("-smoke", "_smoke", "-canary", "_canary", "smoketest", "healthcheck")
 
 BUCKET_META: dict[str, dict[str, str]] = {
     "T0_EXPLICIT_ISSUE": {
@@ -144,16 +145,36 @@ def _local_period_slot(iso_str: str | None) -> int:
         return 0
 
 
+def _validate_str_list(val: Any, field_name: str) -> list[str]:
+    if not isinstance(val, (list, tuple)) or any(not isinstance(item, str) for item in val):
+        raise ValueError(f"Profile field '{field_name}' must be a list of strings, got {type(val).__name__}")
+    return [item for item in val if item]
+
+
 def classify_traffic_type(user_id: str, session_id: str = "", profile: dict[str, Any] | None = None) -> str:
     """Distinguish real user traffic from synthetic probes/healthchecks."""
     prof = profile or {}
-    exact = {s.lower() for s in prof.get("synthetic_users", [])} | DEFAULT_SYNTHETIC_EXACT
-    prefixes = tuple(s.lower() for s in prof.get("synthetic_prefixes", [])) + DEFAULT_SYNTHETIC_PREFIXES
+    raw_users = prof.get("synthetic_users")
+    extra_users = _validate_str_list(raw_users, "synthetic_users") if raw_users is not None else []
+    raw_prefixes = prof.get("synthetic_prefixes")
+    extra_prefixes = _validate_str_list(raw_prefixes, "synthetic_prefixes") if raw_prefixes is not None else []
+
+    exact = {s.lower() for s in extra_users} | DEFAULT_SYNTHETIC_EXACT
+    prefixes = tuple(s.lower() for s in extra_prefixes) + DEFAULT_SYNTHETIC_PREFIXES
+
+    if "synthetic_substrings" in prof and prof["synthetic_substrings"] is not None:
+        sub_list = _validate_str_list(prof["synthetic_substrings"], "synthetic_substrings")
+        substrings = tuple(dict.fromkeys(s.lower() for s in sub_list))
+    else:
+        substrings = DEFAULT_SYNTHETIC_SUBSTRINGS
+
     uid = (user_id or "").strip().lower()
     sid = (session_id or "").strip().lower()
     if uid in exact or (uid and uid.startswith(prefixes)):
         return "synthetic_check"
     if sid and sid.startswith(prefixes):
+        return "synthetic_check"
+    if substrings and ((uid and any(sub in uid for sub in substrings)) or (sid and any(sub in sid for sub in substrings))):
         return "synthetic_check"
     return "real_user"
 
@@ -307,13 +328,14 @@ class OpenAIJudge:
             "1. 仔细核对完整输入、llm_context（包含多轮对话历史、记忆与预加载数据）、每个 Tool 的完整入参和返回结果、以及最终输出文本。\n"
             "2. 【禁止重复上报 Layer 1 硬规则】`layer1_code_findings` 仅供知晓已被代码规则捕获的问题，严禁把 Layer 1 已报的纯高延迟（HIGH_LATENCY_BOTTLENECK）、取消/超时、工具报错、空输出或确定性规则问题再次输出为 UNKNOWN_NEW_FAILURE 或重复项！若除 Layer 1 问题外回答内容与工具使用均正常，必须输出 has_issue=false, severity='NONE', primary_category='OK'。\n"
             "3. 严格避免吹毛求疵与误报：只有存在明确、可验证的软硬伤时才判 has_issue=true；对于正常合理的解释、概念通俗转述或常规条件式建议，一律判 has_issue=false。\n"
-            "4. 若发现问题，必须定位【最先出错的 Span】（first_failure_span_id 与 first_failure_span_name），用简洁大白话写清因果链（causal_chain），并指明修复落点（remediation_target）与可执行建议（actionable_fix）。\n"
-            "5. 若未发现任何软错误，输出 has_issue=false, severity='NONE', primary_category='OK'。\n"
+            "4. 若发现问题，必须定位【最先出错的 Span】（first_failure_span_id 与 first_failure_span_name），用简洁大白话写清因果链（causal_chain），并指明具体的非 none 修复落点（remediation_target）与非空可执行建议（actionable_fix）。\n"
+            "5. 【先推理后定罪】必须先在 reasoning 字段中逐项核对事实证据与领域规则，再依据推理结论填写 has_issue；严禁先写 has_issue=true 又在 causal_chain 中自我推翻。若推理后未发现明确可验证的软错误，必须输出 has_issue=false, severity='NONE', primary_category='OK', remediation_target='none', actionable_fix=''。\n"
             "6. 必须只输出合法 JSON。\n\n"
             f"领域补充规则：\n{rules_text}\n\n"
             f"可用软错误分类表（Error Taxonomy）：\n{json.dumps(judge_cats, ensure_ascii=False, indent=2)}\n\n"
-            "输出 JSON Schema：\n"
+            "输出 JSON Schema（严格按字段顺序，先完成 reasoning 再给结论）：\n"
             "{\n"
+            '  "reasoning": "<先逐项核对用户输入、上下文/工具证据与最终回复，确认是否存在明确可验证的软错误>",\n'
             '  "has_issue": true | false,\n'
             '  "severity": "P0" | "P1" | "P2" | "NONE",\n'
             '  "primary_category": "<category_id 或 OK>",\n'
@@ -654,9 +676,9 @@ def sample_high_value_roots(
             add_item(p, "T4_SYNTHETIC_CHECK", "、".join(p["explicit_reasons"]) if p["explicit_reasons"] else "巡检测试抽样")
             syn_picked += 1
 
-    # T2: Complex / special paths
+    # T2: Complex / special paths (never exceed remaining budget)
     rem = max(0, limit - len(selected))
-    t2_quota = min(len(pool_t2), max(4, rem // 2) if pool_t3 else rem)
+    t2_quota = min(len(pool_t2), rem, max(4, rem // 2)) if pool_t3 else min(len(pool_t2), rem)
     for p in _round_robin_by_slot(pool_t2, t2_quota, user_key_cap=2, used_counts=used_user_key):
         add_item(p, "T2_COMPLEX_OR_SPECIAL", "、".join(p["special_reasons"]))
 
@@ -920,9 +942,18 @@ def merge_attribution(
             "actionable_fix": f["actionable_fix"],
         })
 
+    judge_dropped_reason = ""
+    judge_reasoning = ""
+    if judge_result and isinstance(judge_result.get("reasoning"), str) and judge_result.get("reasoning").strip():
+        judge_reasoning = truncate_text(judge_result["reasoning"].strip(), 1200)
+
     if judge_result and judge_result.get("has_issue"):
         cat = judge_result.get("primary_category") or "UNKNOWN_NEW_FAILURE"
-        j_chain = judge_result.get("causal_chain") or ""
+        j_chain = (judge_result.get("causal_chain") or "").strip()
+        j_target = (judge_result.get("remediation_target") or "system_prompt").strip().lower()
+        j_fix = (judge_result.get("actionable_fix") or "").strip()
+        # Structured self-contradiction guard: judge marked has_issue=true yet gave remediation_target="none" and empty actionable_fix.
+        is_self_contradictory = (j_target == "none" and not j_fix)
         has_l1_latency = any(f["category"] == "HIGH_LATENCY_BOTTLENECK" for f in code_findings)
         is_dup_latency = (
             cat == "UNKNOWN_NEW_FAILURE"
@@ -933,7 +964,15 @@ def merge_attribution(
             f["category"] == cat and any(kw in j_chain for kw in (f.get("dedup_judge_keywords") or []))
             for f in code_findings
         )
-        if cat != "OK" and not is_dup_latency and not is_dup_custom:
+        if cat == "OK":
+            judge_dropped_reason = "category_ok"
+        elif is_self_contradictory:
+            judge_dropped_reason = "self_contradictory"
+        elif is_dup_latency:
+            judge_dropped_reason = "duplicate_layer1_latency"
+        elif is_dup_custom:
+            judge_dropped_reason = "duplicate_layer1_rule"
+        else:
             all_issues.append({
                 "source": "AI 裁判",
                 "category": cat,
@@ -942,7 +981,7 @@ def merge_attribution(
                 "first_failure_span_name": judge_result.get("first_failure_span_name") or "unknown",
                 "causal_chain": j_chain,
                 "remediation_target": judge_result.get("remediation_target") or "system_prompt",
-                "actionable_fix": judge_result.get("actionable_fix") or "",
+                "actionable_fix": j_fix,
                 "confidence": judge_result.get("confidence"),
             })
 
@@ -967,6 +1006,10 @@ def merge_attribution(
         "tools": digest.get("tools_display", []),
         "final_output": digest["final_output"],
     }
+    if judge_reasoning:
+        base["judge_reasoning"] = judge_reasoning
+    if judge_dropped_reason:
+        base["judge_dropped_reason"] = judge_dropped_reason
 
     if not all_issues:
         base.update({
