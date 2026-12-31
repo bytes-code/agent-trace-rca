@@ -48,14 +48,14 @@ python3 trace_rca.py --demo
 
 ---
 
-## 四层漏斗架构（V1.5）
+## 四层漏斗架构（V2.0）
 
 ```mermaid
 flowchart TD
-    A["Layer 0: Langfuse v4 翻页全量体检 + 五档高价值分层抽样 (0 Token)<br/>无偏全量大盘 + 剥离巡检流量(T4)<br/>T0显性出事(100%) → T1主动对话(优先100%) → T2复杂路径 → T3去重分时段基线"] --> B["Layer 1: 确定性代码硬规则 (0 Token, 100% 稳定)<br/>超时 / 分级取消 / 工具报错 / 空或重复输出 / 同参重复调工具 / 高延迟<br/>+ Profile 声明式业务正则硬规则"]
-    B --> C["Layer 2: 单 AI 轨迹级 RCA 裁判 (1 Trace = 1 Call)<br/>加载可配置 Taxonomy + Domain Rules<br/>定位 first_failure_span + causal_chain + remediation_target<br/>内置防重复上报 Layer 1 兜底"]
-    C --> D["Layer 3: 防抽偏分桶报告 + 共性根因聚类<br/>HTML(全量无偏大盘 / 分桶独立异常率漏斗 / 巡检体检栏 / 根因聚类 / 完整回放) + JSON"]
-    E["Golden Calibration Gate (golden_eval.py)<br/>离线脱敏考卷重放 → 量化 TPR(防漏报) / TNR(防误报) 门禁"] -. 每次改规则/Prompt必跑 .-> B
+    A["Layer 0: Langfuse v4 全量体检 + 保底分层抽样 (0 Token)<br/>无偏全量大盘 + 剥离巡检流量(T4) + 默认 20% 基线保底防挤占<br/>T0显性出事 → T1主动对话 → T2复杂路径 → T3去重分时段基线"] --> B["Layer 1: 确定性代码硬规则 (0 Token, 100% 稳定)<br/>超时 / 分级取消 / 工具报错 / 空或重复输出 / 同参重复调工具 / 高延迟<br/>+ Profile 声明式业务正则硬规则"]
+    B --> C["Layer 2: 单级或双级跨家族裁判漏斗<br/>便宜初筛 → 仅把疑似异常/低置信灰区送给跨家族旗舰盲审复核<br/>定位 first_failure_span + causal_chain + remediation_target"]
+    C --> D["Layer 3: 加权还原 + Rogan-Gladen 去皮校准报告<br/>分桶加权真实异常率 / 校准漂移提醒 / 一键导出脱敏金标草稿"]
+    E["Golden Calibration Gate (golden_eval.py)<br/>拒绝未人工终裁草稿 → 量化 TPR/TNR 并导出 calibration.json"] -. 校准参数 & 回归门禁 .-> D
 ```
 
 ---
@@ -85,6 +85,14 @@ python3 trace_rca.py \
 
 # 仅跑 Layer 1 硬规则（0 Token）
 python3 trace_rca.py --env production --skip-judge
+
+# V2.0 高阶用法：双级跨家族裁判 + Rogan-Gladen 校准 + 自动导出脱敏金标草稿
+python3 trace_rca.py --env production --hours 24 --limit 60 \
+  --baseline-reserve-ratio 0.2 \
+  --judge-model gpt-4o-mini \
+  --verifier-model claude-sonnet-4-5 \
+  --calibration-file reports/calibration.json \
+  --export-golden-drafts reports/golden-drafts.json
 ```
 
 ### 3. 运行黄金考卷校准门禁 & 单元测试
@@ -93,8 +101,12 @@ python3 trace_rca.py --env production --skip-judge
 # 运行核心单元测试（纯离线，0 Token）
 python3 -m unittest test_trace_rca.py -v
 
-# 运行黄金考卷校准（--layer1-only 为 0 Token 秒跑；去掉参数则跑全链路真裁判）
-python3 golden_eval.py --golden golden_cases.example.json --profile profile.example.json --layer1-only
+# 运行黄金考卷校准并导出校准参数（--layer1-only 为 0 Token 秒跑；去掉参数跑全链路真裁判）
+python3 golden_eval.py \
+  --golden golden_cases.example.json \
+  --profile profile.example.json \
+  --save-calibration reports/calibration.json \
+  --layer1-only
 ```
 
 ---

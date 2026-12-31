@@ -211,16 +211,20 @@ class TestTraceRCA(unittest.TestCase):
             {"traceId": f"t3_{i}", "id": f"r3_{i}", "name": "chat_page", "userId": f"b{i}", "startTime": f"2026-12-30T0{i}:50:00Z", "latency": 2.5, "output": "ans", "input": '{"page_context":{"page":"HOME"}}'}
             for i in range(5)
         ]
-        # Budget = 4: T0 takes 3, T1 takes 1 -> rem=0, T2 must NOT overflow budget!
-        selected, stats, _ = trace_rca.sample_high_value_roots(roots, limit=4, latency_threshold=8.5)
+        # Budget = 4 (with reserve=0): T0 takes 3, T1 takes 1 -> rem=0, T2 must NOT overflow budget!
+        selected, stats, _ = trace_rca.sample_high_value_roots(
+            roots, limit=4, latency_threshold=8.5, baseline_reserve_ratio=0.0
+        )
         self.assertEqual(len(selected), 4)
         self.assertEqual(stats["T0_EXPLICIT_ISSUE"]["sampled"], 3)
         self.assertEqual(stats["T1_USER_CHAT"]["sampled"], 1)
         self.assertEqual(stats["T2_COMPLEX_OR_SPECIAL"]["sampled"], 0)
         self.assertEqual(stats["T3_PAGE_BASELINE"]["sampled"], 0)
 
-        # Budget = 6: T0=3, T1=2 -> rem=1, T2 must be capped at 1 (not 4)!
-        selected6, stats6, _ = trace_rca.sample_high_value_roots(roots, limit=6, latency_threshold=8.5)
+        # Budget = 6 (with reserve=0): T0=3, T1=2 -> rem=1, T2 must be capped at 1 (not 4)!
+        selected6, stats6, _ = trace_rca.sample_high_value_roots(
+            roots, limit=6, latency_threshold=8.5, baseline_reserve_ratio=0.0
+        )
         self.assertEqual(len(selected6), 6)
         self.assertEqual(stats6["T2_COMPLEX_OR_SPECIAL"]["sampled"], 1)
 
@@ -334,6 +338,298 @@ class TestTraceRCA(unittest.TestCase):
         )
         self.assertIn("t_reason_001"[:8], html_out)
         self.assertIn("工具显示订单为待处理", html_out)
+
+    def test_baseline_reserve_protects_t3_and_chat_when_t0_spikes(self):
+        # 10 explicit errors + 6 normal baseline pages, limit=10, default reserve=0.2 -> T3 must keep 2 slots!
+        roots = [
+            {"traceId": f"t0_{i}", "id": f"r0_{i}", "name": "chat", "userId": f"u{i}", "startTime": f"2026-12-30T0{i}:00:00Z", "latency": 12.0, "output": "ans", "input": '{"question":"slow"}'}
+            for i in range(10)
+        ] + [
+            {"traceId": f"t3_{i}", "id": f"r3_{i}", "name": "chat_page", "userId": f"b{i}", "startTime": f"2026-12-30T1{i}:00:00Z", "latency": 2.0, "output": "ok", "input": '{"page_context":{"page":"HOME"}}'}
+            for i in range(6)
+        ]
+        selected, stats, _ = trace_rca.sample_high_value_roots(roots, limit=10, latency_threshold=8.5)
+        self.assertEqual(len(selected), 10)
+        self.assertEqual(stats["T3_PAGE_BASELINE"]["sampled"], 2)
+        self.assertEqual(stats["T0_EXPLICIT_ISSUE"]["sampled"], 8)
+
+        # Pure chat app (no T3 pool): reserve protects T1 normal chats when T0 spikes!
+        chat_only_roots = [
+            {"traceId": f"t0_{i}", "id": f"r0_{i}", "name": "chat", "userId": f"u{i}", "startTime": f"2026-12-30T0{i}:00:00Z", "latency": 12.0, "output": "ans", "input": '{"question":"slow"}'}
+            for i in range(10)
+        ] + [
+            {"traceId": f"t1_{i}", "id": f"r1_{i}", "name": "chat", "userId": f"c{i}", "startTime": f"2026-12-30T1{i}:00:00Z", "latency": 2.0, "output": "ok", "input": '{"question":"hi"}'}
+            for i in range(5)
+        ]
+        sel_chat, stats_chat, _ = trace_rca.sample_high_value_roots(chat_only_roots, limit=10, latency_threshold=8.5)
+        self.assertEqual(len(sel_chat), 10)
+        self.assertEqual(stats_chat["T1_USER_CHAT"]["sampled"], 2)
+        self.assertEqual(stats_chat["T0_EXPLICIT_ISSUE"]["sampled"], 8)
+
+        with self.assertRaises(ValueError):
+            trace_rca.sample_high_value_roots(roots, limit=10, baseline_reserve_ratio=-0.1)
+        with self.assertRaises(ValueError):
+            trace_rca.sample_high_value_roots(roots, limit=10, baseline_reserve_ratio=0.9)
+
+    def test_weighted_global_rate_and_partial_coverage(self):
+        buckets = [
+            {"bucket": "T0_EXPLICIT_ISSUE", "pool": 10, "sampled": 10, "issues": 10, "issue_rate_pct": 100.0},
+            {"bucket": "T1_USER_CHAT", "pool": 0, "sampled": 0, "issues": 0, "issue_rate_pct": 0.0},
+            {"bucket": "T2_COMPLEX_OR_SPECIAL", "pool": 0, "sampled": 0, "issues": 0, "issue_rate_pct": 0.0},
+            {"bucket": "T3_PAGE_BASELINE", "pool": 90, "sampled": 10, "issues": 0, "issue_rate_pct": 0.0},
+            {"bucket": "T4_SYNTHETIC_CHECK", "pool": 50, "sampled": 0, "issues": 0, "issue_rate_pct": 0.0},
+        ]
+        est = trace_rca.compute_weighted_global_estimate(buckets)
+        self.assertEqual(est["real_user_pool"], 100)
+        self.assertEqual(est["coverage_pct"], 100.0)
+        self.assertAlmostEqual(est["weighted_issue_rate_pct"], 10.0, places=1)
+        self.assertEqual(est["unsampled_buckets"], [])
+
+        # Partial coverage: T3 pool=90 not sampled -> must report 10% coverage, never silently assume 0%
+        partial_buckets = [
+            {"bucket": "T0_EXPLICIT_ISSUE", "pool": 10, "sampled": 10, "issues": 10, "issue_rate_pct": 100.0},
+            {"bucket": "T3_PAGE_BASELINE", "pool": 90, "sampled": 0, "issues": 0, "issue_rate_pct": 0.0},
+        ]
+        est_p = trace_rca.compute_weighted_global_estimate(partial_buckets)
+        self.assertEqual(est_p["coverage_pct"], 10.0)
+        self.assertEqual(est_p["unsampled_buckets"], ["T3_PAGE_BASELINE"])
+
+    def test_two_stage_cascade_judge_escalation_overturn_gray_zone_and_failsafe(self):
+        class FakeJudge:
+            def __init__(self, model: str, responses: dict[str, dict | Exception]):
+                self.model = model
+                self.responses = responses
+                self.calls: list[str] = []
+
+            def judge_trace(self, taxonomy, trace_digest, code_findings, profile=None):
+                tid = trace_digest["trace_id"]
+                self.calls.append(tid)
+                resp = self.responses[tid]
+                if isinstance(resp, Exception):
+                    raise resp
+                return resp
+
+        taxonomy = json.loads((Path(__file__).parent / "taxonomy.example.json").read_text(encoding="utf-8"))
+        base_digest = {
+            "root_id": "r1", "root_name": "chat", "user_id": "u1", "session_id": "s1",
+            "start_time": "2026-12-31T01:00:00Z", "latency_s": 2.0, "outcome": "ok",
+            "status_message": "", "question": "hi", "final_output": "hello", "spans": [],
+        }
+        s1 = FakeJudge("gpt-4o-mini", {
+            "t_pass": {"reasoning": "ok", "has_issue": False, "severity": "NONE", "primary_category": "OK", "confidence": 0.95},
+            "t_fp": {"reasoning": "looks wrong", "has_issue": True, "severity": "P1", "primary_category": "DATA_HALLUCINATION", "causal_chain": "bad", "remediation_target": "system_prompt", "actionable_fix": "fix", "confidence": 0.82},
+            "t_gray": {"reasoning": "unsure", "has_issue": False, "severity": "NONE", "primary_category": "OK", "confidence": 0.55},
+            "t_err": {"reasoning": "flag", "has_issue": True, "severity": "P0", "primary_category": "DATA_HALLUCINATION", "causal_chain": "bad", "remediation_target": "system_prompt", "actionable_fix": "fix", "confidence": 0.90},
+        })
+        s2 = FakeJudge("claude-sonnet-4-5", {
+            "t_fp": {"reasoning": "actually matches tool output", "has_issue": False, "severity": "NONE", "primary_category": "OK", "confidence": 0.96},
+            "t_gray": {"reasoning": "missed refund mismatch", "has_issue": True, "severity": "P0", "primary_category": "DATA_HALLUCINATION", "causal_chain": "refund mismatch", "remediation_target": "system_prompt", "actionable_fix": "fix refund", "confidence": 0.93},
+            "t_err": RuntimeError("verifier timeout"),
+        })
+        cascade = trace_rca.CascadeJudge(s1, s2, gray_zone_threshold=0.75)
+        self.assertFalse(cascade.same_family_warning)
+        self.assertTrue(trace_rca.CascadeJudge(s1, FakeJudge("gpt-5", {})).same_family_warning)
+
+        # 1. High-conf OK -> Stage 2 skipped
+        v_pass, audit_pass = cascade.judge_trace_with_audit(taxonomy, {**base_digest, "trace_id": "t_pass"}, [])
+        self.assertFalse(v_pass["has_issue"])
+        self.assertFalse(audit_pass["escalated"])
+        self.assertEqual(audit_pass["outcome"], "stage1_pass")
+        self.assertNotIn("t_pass", s2.calls)
+
+        # 2. Stage 1 FP overturned by Stage 2
+        v_fp, audit_fp = cascade.judge_trace_with_audit(taxonomy, {**base_digest, "trace_id": "t_fp"}, [])
+        self.assertFalse(v_fp["has_issue"])
+        self.assertTrue(audit_fp["escalated"])
+        self.assertTrue(audit_fp["disagreement"])
+        self.assertEqual(audit_fp["outcome"], "stage2_overturned_fp")
+
+        # 3. Gray-zone FN caught by Stage 2
+        v_gray, audit_gray = cascade.judge_trace_with_audit(taxonomy, {**base_digest, "trace_id": "t_gray"}, [])
+        self.assertTrue(v_gray["has_issue"])
+        self.assertEqual(v_gray["severity"], "P0")
+        self.assertTrue(audit_gray["disagreement"])
+        self.assertEqual(audit_gray["outcome"], "stage2_caught_gray_fn")
+
+        # 4. Stage 2 API error -> fail-safe keeps Stage 1 P0 verdict
+        v_err, audit_err = cascade.judge_trace_with_audit(taxonomy, {**base_digest, "trace_id": "t_err"}, [])
+        self.assertTrue(v_err["has_issue"])
+        self.assertEqual(audit_err["outcome"], "stage2_error_fallback")
+
+    def test_export_golden_drafts_redaction_and_unreviewed_gate(self):
+        import tempfile
+
+        results = [
+            {
+                "trace_id": "real_tid_disagree", "root_id": "r1", "root_name": "chat",
+                "user_id": "alice@example.com", "session_id": "sess_secret_99",
+                "sampling_bucket": "T1_USER_CHAT", "start_time": "2026-12-31T01:00:00Z",
+                "latency_s": 2.3, "outcome": "ok",
+                "question": "Email alice@example.com with key sk-proj-1234567890abcdef123456",
+                "final_output": "Sent to alice@example.com",
+                "has_issue": False, "severity": "NONE", "primary_category": "OK", "issues": [],
+                "cascade_audit": {"disagreement": True, "outcome": "stage2_overturned_fp", "stage1_primary": "DATA_HALLUCINATION", "stage2_primary": "OK"},
+            },
+            {
+                "trace_id": "real_tid_p0", "root_id": "r2", "root_name": "chat",
+                "user_id": "u_real_2", "session_id": "s_real_2",
+                "sampling_bucket": "T1_USER_CHAT", "start_time": "2026-12-31T02:00:00Z",
+                "latency_s": 3.0, "outcome": "ok", "question": "Check refund",
+                "final_output": "Full refund $129",
+                "has_issue": True, "severity": "P0", "primary_category": "DATA_HALLUCINATION",
+                "issues": [{"source": "AI 裁判", "category": "DATA_HALLUCINATION", "severity": "P0"}],
+            },
+            {
+                "trace_id": "real_tid_ok", "root_id": "r3", "root_name": "chat_page",
+                "user_id": "u_real_3", "session_id": "s_real_3",
+                "sampling_bucket": "T3_PAGE_BASELINE", "start_time": "2026-12-31T03:00:00Z",
+                "latency_s": 1.8, "outcome": "ok", "question": "Summary",
+                "final_output": "All good",
+                "has_issue": False, "severity": "NONE", "primary_category": "OK", "issues": [],
+            },
+        ]
+        digests_by_id = {
+            r["trace_id"]: {
+                "trace_id": r["trace_id"], "root_id": r["root_id"], "root_name": r["root_name"],
+                "user_id": r["user_id"], "session_id": r["session_id"], "start_time": r["start_time"],
+                "latency_s": r["latency_s"], "outcome": r["outcome"], "status_message": "",
+                "question": r["question"], "final_output": r["final_output"], "spans": [],
+            }
+            for r in results
+        }
+        pack = trace_rca.build_golden_draft_pack(results, digests_by_id, max_cases=10)
+        self.assertEqual(len(pack["cases"]), 3)
+        # Disagreement case must be prioritized first!
+        self.assertEqual(pack["cases"][0]["draft_reason"], "cascade_disagreement")
+        self.assertEqual(pack["cases"][0]["review_status"], "PENDING_HUMAN_REVIEW")
+        # PII & API keys must be scrubbed
+        d0 = pack["cases"][0]["digest"]
+        self.assertNotIn("alice@example.com", d0["user_id"])
+        self.assertNotIn("alice@example.com", d0["question"])
+        self.assertNotIn("sk-proj-1234567890abcdef123456", d0["question"])
+
+        # golden_eval.py MUST refuse unreviewed drafts!
+        with tempfile.TemporaryDirectory() as tmpdir:
+            draft_path = Path(tmpdir) / "drafts.json"
+            draft_path.write_text(json.dumps(pack, ensure_ascii=False), encoding="utf-8")
+            rc_unreviewed = golden_eval.main([
+                "--golden", str(draft_path),
+                "--taxonomy", str(Path(__file__).parent / "taxonomy.example.json"),
+                "--layer1-only",
+            ])
+            self.assertNotEqual(rc_unreviewed, 0)
+
+            # Once human approves a case and fills expected, golden_eval accepts it
+            pack["cases"] = [pack["cases"][2]]
+            pack["cases"][0]["review_status"] = "APPROVED"
+            pack["cases"][0]["expected"]["has_issue"] = False
+            pack["cases"][0]["expected"]["primary_category"] = "OK"
+            draft_path.write_text(json.dumps(pack, ensure_ascii=False), encoding="utf-8")
+            rc_approved = golden_eval.main([
+                "--golden", str(draft_path),
+                "--taxonomy", str(Path(__file__).parent / "taxonomy.example.json"),
+                "--layer1-only",
+            ])
+            self.assertEqual(rc_approved, 0)
+
+    def test_rogan_gladen_calibration_and_drift_detection(self):
+        # Textbook Rogan-Gladen: raw=11.6%, TPR=0.90, TNR=0.90 -> true=2.0%
+        cal_data = {
+            "tpr": 0.90,
+            "tnr": 0.90,
+            "pos_count": 100,
+            "neg_count": 100,
+            "judge_model": "gpt-4o-mini",
+            "verifier_model": "",
+            "taxonomy_version": "v1.5",
+            "calibrated_at": "2026-12-30T00:00:00Z",
+        }
+        res = trace_rca.calibrate_issue_rate(
+            raw_rate_pct=11.6,
+            calibration_data=cal_data,
+            current_judge_model="gpt-4o-mini",
+            current_verifier_model="",
+            current_taxonomy_version="v1.5",
+            now_utc=trace_rca.datetime(2026, 12, 31, 0, 0, tzinfo=trace_rca.timezone.utc),
+        )
+        self.assertEqual(res["status"], "ok")
+        self.assertAlmostEqual(res["calibrated_rate_pct"], 2.0, places=1)
+        self.assertFalse(res["is_stale"])
+        self.assertEqual(res["drift_warnings"], [])
+
+        # Noise-floor clamp: raw 5.0% < 10% FPR -> clamps to 0.0%
+        res_low = trace_rca.calibrate_issue_rate(5.0, cal_data, "gpt-4o-mini", "", "v1.5",
+            now_utc=trace_rca.datetime(2026, 12, 31, 0, 0, tzinfo=trace_rca.timezone.utc))
+        self.assertEqual(res_low["calibrated_rate_pct"], 0.0)
+        self.assertTrue(res_low["clamped_low"])
+
+        # Broken coin-flip judge (TPR=0.5, TNR=0.5) -> uncalibratable (no ZeroDivisionError)
+        bad_cal = {**cal_data, "tpr": 0.5, "tnr": 0.5}
+        res_bad = trace_rca.calibrate_issue_rate(10.0, bad_cal, "gpt-4o-mini", "", "v1.5")
+        self.assertEqual(res_bad["status"], "uncalibratable")
+
+        # Drift warnings: model changed + >30 days old
+        res_drift = trace_rca.calibrate_issue_rate(
+            11.6,
+            {**cal_data, "calibrated_at": "2026-10-01T00:00:00Z"},
+            current_judge_model="gpt-5-mini",
+            current_verifier_model="",
+            current_taxonomy_version="v1.6",
+            now_utc=trace_rca.datetime(2026, 12, 31, 0, 0, tzinfo=trace_rca.timezone.utc),
+        )
+        self.assertTrue(res_drift["is_stale"])
+        self.assertGreaterEqual(len(res_drift["drift_warnings"]), 3)
+
+    def test_v2_end_to_end_calibration_and_golden_draft_cli(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            cal_file = tmp / "calibration.json"
+            draft_file = tmp / "golden_drafts.json"
+
+            # 1. Save calibration JSON from golden_eval.py
+            rc_cal = golden_eval.main([
+                "--golden", str(Path(__file__).parent / "golden_cases.example.json"),
+                "--taxonomy", str(Path(__file__).parent / "taxonomy.example.json"),
+                "--profile", str(Path(__file__).parent / "profile.example.json"),
+                "--layer1-only",
+                "--save-calibration", str(cal_file),
+            ])
+            self.assertEqual(rc_cal, 0)
+            self.assertTrue(cal_file.exists())
+            cal_json = json.loads(cal_file.read_text(encoding="utf-8"))
+            self.assertEqual(cal_json["tpr"], 1.0)
+            self.assertEqual(cal_json["tnr"], 1.0)
+
+            # 2. Run --demo with --calibration-file and --export-golden-drafts
+            rc_demo = trace_rca.main([
+                "--demo",
+                "--out-dir", str(tmp),
+                "--calibration-file", str(cal_file),
+                "--export-golden-drafts", str(draft_file),
+                "--golden-drafts-limit", "8",
+            ])
+            self.assertEqual(rc_demo, 0)
+            self.assertTrue(draft_file.exists())
+
+            report_json = json.loads((tmp / "demo-trace-rca.json").read_text(encoding="utf-8"))
+            report_html = (tmp / "demo-trace-rca.html").read_text(encoding="utf-8")
+            self.assertEqual(report_json["weighted_estimate"]["coverage_pct"], 100.0)
+            self.assertEqual(report_json["calibration_estimate"]["status"], "ok")
+            self.assertIn("校准后估计真实异常率", report_html)
+
+            drafts = json.loads(draft_file.read_text(encoding="utf-8"))
+            self.assertGreaterEqual(len(drafts["cases"]), 4)
+            self.assertTrue(all(c["review_status"] == "PENDING_HUMAN_REVIEW" for c in drafts["cases"]))
+
+            # 3. Exported unreviewed drafts must be rejected by golden_eval.py
+            rc_reject = golden_eval.main([
+                "--golden", str(draft_file),
+                "--taxonomy", str(Path(__file__).parent / "taxonomy.example.json"),
+                "--layer1-only",
+            ])
+            self.assertNotEqual(rc_reject, 0)
 
 
 if __name__ == "__main__":

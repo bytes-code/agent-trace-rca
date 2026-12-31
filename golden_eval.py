@@ -15,6 +15,7 @@ import os
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -25,10 +26,25 @@ import trace_rca as rca  # noqa: E402
 DEFAULT_GOLDEN_PATH = REPO_DIR / "golden_cases.example.json"
 
 
+def validate_golden_cases(cases: list[dict[str, Any]]) -> list[str]:
+    """Refuse unreviewed machine-generated draft cases so unverified LLM labels never poison calibration."""
+    errors: list[str] = []
+    for c in cases:
+        cid = c.get("case_id", "<unknown>")
+        status = str(c.get("review_status") or "").strip().upper()
+        if status == "PENDING_HUMAN_REVIEW":
+            errors.append(f"{cid}: 尚未经人工终裁（review_status=PENDING_HUMAN_REVIEW），严禁直接作为金标考卷")
+            continue
+        exp = c.get("expected") or {}
+        if not isinstance(exp.get("has_issue"), bool):
+            errors.append(f"{cid}: expected.has_issue 必须为明确的布尔值 true/false（当前: {exp.get('has_issue')!r}）")
+    return errors
+
+
 def evaluate_case(
     case: dict[str, Any],
     taxonomy: dict[str, Any],
-    judge: rca.OpenAIJudge | None,
+    judge: Any | None,
     layer1_only: bool,
     latency_threshold: float,
     profile: dict[str, Any] | None = None,
@@ -39,12 +55,16 @@ def evaluate_case(
 
     l1 = rca.run_layer1_rules(digest, latency_threshold=latency_threshold, profile=profile)
     l2 = None
+    audit = None
     ran_judge = False
     if not layer1_only and judge is not None and (digest.get("outcome") or "").lower() == "ok" and digest.get("final_output"):
         ran_judge = True
-        l2 = judge.judge_trace(taxonomy, digest, l1, profile=profile)
+        if isinstance(judge, rca.CascadeJudge):
+            l2, audit = judge.judge_trace_with_audit(taxonomy, digest, l1, profile=profile)
+        else:
+            l2 = judge.judge_trace(taxonomy, digest, l1, profile=profile)
 
-    res = rca.merge_attribution(digest, l1, l2)
+    res = rca.merge_attribution(digest, l1, l2, cascade_audit=audit)
     got_has_issue = bool(res["has_issue"])
     got_cats = {iss["category"] for iss in res.get("issues", [])}
     got_primary = res.get("primary_category", "OK")
@@ -92,10 +112,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--taxonomy", type=Path, default=rca.DEFAULT_TAXONOMY_PATH, help="Taxonomy JSON path")
     parser.add_argument("--profile", type=Path, default=None, help="Optional domain profile JSON path")
     parser.add_argument("--env-file", type=Path, default=rca.DEFAULT_ENV_PATH, help="Path to .env file")
-    parser.add_argument("--judge-model", default="", help="Override judge model")
+    parser.add_argument("--judge-model", default="", help="Override Stage-1 judge model")
     parser.add_argument("--reasoning-effort", default="low", choices=["none", "low", "medium"])
+    parser.add_argument("--verifier-model", default="", help="Optional Stage-2 flagship verifier model for cascade calibration")
+    parser.add_argument("--verifier-base-url", default="", help="Optional OpenAI-compatible base URL for Stage-2 verifier")
+    parser.add_argument("--verifier-reasoning-effort", default="medium", choices=["none", "low", "medium"])
+    parser.add_argument("--cascade-gray-zone", type=float, default=rca.DEFAULT_CASCADE_GRAY_ZONE)
     parser.add_argument("--latency-threshold", type=float, default=8.5)
     parser.add_argument("--layer1-only", action="store_true", help="Run Layer 1 deterministic checks only (0 Token)")
+    parser.add_argument("--save-calibration", type=Path, default=None, help="Save calibrated TPR/TNR JSON for trace_rca.py --calibration-file")
     parser.add_argument("--case", default="", help="Filter by case_id substring")
     parser.add_argument("--workers", type=int, default=4, help="Concurrent worker threads")
     args = parser.parse_args(argv)
@@ -114,8 +139,16 @@ def main(argv: list[str] | None = None) -> int:
         print("ERROR: No matching golden cases found", file=sys.stderr)
         return 2
 
-    judge = None
+    validation_errors = validate_golden_cases(cases)
+    if validation_errors:
+        print("ERROR: 黄金考卷校验失败（禁止未人工终裁的草稿进入校准门禁）:", file=sys.stderr)
+        for err in validation_errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 2
+
+    judge: Any = None
     judge_model = "SKIP"
+    verifier_model = ""
     if not args.layer1_only:
         env_vars = rca.load_env_file(args.env_file)
         openai_key = env_vars.get("OPENAI_API_KEY") or os.environ.get("OPENAI_API_KEY", "")
@@ -124,9 +157,32 @@ def main(argv: list[str] | None = None) -> int:
         if not openai_key:
             print("ERROR: Missing OPENAI_API_KEY for full calibration (use --layer1-only for 0-token check)", file=sys.stderr)
             return 2
-        judge = rca.OpenAIJudge(openai_key, openai_base, judge_model, reasoning_effort=args.reasoning_effort)
+        stage1 = rca.OpenAIJudge(openai_key, openai_base, judge_model, reasoning_effort=args.reasoning_effort)
+        verifier_model = (
+            args.verifier_model
+            or env_vars.get("VERIFIER_JUDGE_MODEL")
+            or os.environ.get("VERIFIER_JUDGE_MODEL", "")
+            or env_vars.get("OPENAI_VERIFIER_MODEL")
+            or os.environ.get("OPENAI_VERIFIER_MODEL", "")
+            or profile.get("default_verifier_model", "")
+        )
+        if verifier_model:
+            verifier_key = env_vars.get("VERIFIER_API_KEY") or os.environ.get("VERIFIER_API_KEY") or openai_key
+            verifier_base = args.verifier_base_url or env_vars.get("VERIFIER_BASE_URL") or os.environ.get("VERIFIER_BASE_URL") or openai_base
+            stage2 = rca.OpenAIJudge(verifier_key, verifier_base, verifier_model, reasoning_effort=args.verifier_reasoning_effort)
+            judge = rca.CascadeJudge(stage1, stage2, gray_zone_threshold=args.cascade_gray_zone)
+        else:
+            judge = stage1
 
-    mode_lbl = "Layer 1 仅硬规则（0 Token）" if args.layer1_only else f"全链路校准（Layer 1 + {judge_model}/{args.reasoning_effort}）"
+    mode_lbl = (
+        "Layer 1 仅硬规则（0 Token）"
+        if args.layer1_only
+        else (
+            f"双级联校准（Layer 1 + {judge_model} -> {verifier_model}）"
+            if verifier_model
+            else f"全链路校准（Layer 1 + {judge_model}/{args.reasoning_effort}）"
+        )
+    )
     print(f"=== 黄金考卷校准开始 | 考卷 {golden.get('version', 'v1')} ({len(cases)} 题) | 模式: {mode_lbl} ===")
     t0 = time.time()
 
@@ -142,6 +198,8 @@ def main(argv: list[str] | None = None) -> int:
     neg_cases = [o for o in outcomes if o["expected_has_issue"] is False]
     tp = sum(1 for o in pos_cases if o["passed"])
     tn = sum(1 for o in neg_cases if o["passed"])
+    tpr = (tp / len(pos_cases)) if pos_cases else 0.0
+    tnr = (tn / len(neg_cases)) if neg_cases else 0.0
 
     for o in outcomes:
         mark = "PASS" if o["passed"] else "FAIL"
@@ -155,14 +213,35 @@ def main(argv: list[str] | None = None) -> int:
             if o["got_causal_chain"]:
                 print(f"         ↳ 裁判理由: {o['got_causal_chain'][:160]}")
 
-    tpr_str = f"{tp}/{len(pos_cases)} ({tp/len(pos_cases)*100:.1f}%)" if pos_cases else "N/A"
-    tnr_str = f"{tn}/{len(neg_cases)} ({tn/len(neg_cases)*100:.1f}%)" if neg_cases else "N/A"
+    tpr_str = f"{tp}/{len(pos_cases)} ({tpr*100:.1f}%)" if pos_cases else "N/A"
+    tnr_str = f"{tn}/{len(neg_cases)} ({tnr*100:.1f}%)" if neg_cases else "N/A"
     print("-" * 92)
     print(
         f"总通过: {passed}/{total} ({passed/total*100:.1f}%) | "
         f"正例检出率 TPR(防漏报): {tpr_str} | "
         f"负例通过率 TNR(防误报): {tnr_str} | 总耗时: {time.time()-t0:.1f}s"
     )
+
+    if args.save_calibration:
+        cal_payload = {
+            "schema_version": "v1",
+            "calibrated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "golden_version": golden.get("version", "v1"),
+            "taxonomy_version": taxonomy.get("version", "v1"),
+            "mode": "layer1_only" if args.layer1_only else ("two_stage_cascade" if verifier_model else "single_judge"),
+            "judge_model": judge_model,
+            "verifier_model": verifier_model,
+            "pos_count": len(pos_cases),
+            "neg_count": len(neg_cases),
+            "tp": tp,
+            "tn": tn,
+            "tpr": round(tpr, 4),
+            "tnr": round(tnr, 4),
+        }
+        args.save_calibration.parent.mkdir(parents=True, exist_ok=True)
+        args.save_calibration.write_text(json.dumps(cal_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"校准参数已写入: {args.save_calibration}")
+
     return 0 if passed == total else 1
 
 

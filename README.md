@@ -48,14 +48,14 @@ Every flagged trace pinpoints the **first failing span**, **causal chain**, **re
 
 ---
 
-## Four-Layer Architecture (`V1.5`)
+## Four-Layer Architecture (`V2.0`)
 
 ```mermaid
 flowchart TD
-    A["Layer 0: Full-Window Scan & Stratified Sampling (0 Token)<br/>Unbiased full-window KPIs + Synthetic probe isolation (T4)<br/>T0 Explicit Issues (100%) -> T1 Active User Chats -> T2 Complex Paths -> T3 Time-Balanced Baseline"] --> B["Layer 1: Deterministic Hard Rules (0 Token, 100% Stable)<br/>Timeouts / tiered cancels / tool errors / empty or duplicate output / duplicate identical tool calls / high latency<br/>+ Declarative Profile Regex Rules"]
-    B --> C["Layer 2: Single-Call Trace RCA Judge (1 Trace = 1 Call)<br/>Configurable Error Taxonomy + Domain Rules<br/>Pinpoints first_failure_span + causal_chain + remediation_target<br/>Built-in anti-duplication against Layer 1"]
-    C --> D["Layer 3: Anti-Bias HTML & JSON Reports<br/>Unbiased window KPIs / Per-bucket issue rates / Synthetic health bar / Root-cause clusters / Full replay"]
-    E["Golden Calibration Gate (golden_eval.py)<br/>Offline golden set replay -> Quantifies TPR / TNR"] -. Run on every rule/prompt change .-> B
+    A["Layer 0: Full-Window Scan & Protected Stratified Sampling (0 Token)<br/>Unbiased KPIs + Synthetic isolation (T4) + 20% baseline reserve against T0 spikes<br/>T0 Explicit Issues -> T1 Active User Chats -> T2 Complex Paths -> T3 Baseline"] --> B["Layer 1: Deterministic Hard Rules (0 Token, 100% Stable)<br/>Timeouts / tiered cancels / tool errors / empty or duplicate output / duplicate identical tool calls / high latency<br/>+ Declarative Profile Regex Rules"]
+    B --> C["Layer 2: Single or Two-Stage Cross-Family Cascade Judge<br/>Cheap Stage-1 screener -> Independent Stage-2 flagship verifier on flagged / low-confidence traces<br/>Pinpoints first_failure_span + causal_chain + remediation_target"]
+    C --> D["Layer 3: Weighted + Rogan-Gladen Calibrated Reports<br/>Population-weighted issue rate / Drift warnings / One-click redacted golden draft export"]
+    E["Golden Calibration Gate (golden_eval.py)<br/>Rejects unreviewed drafts -> Quantifies TPR/TNR & exports calibration.json"] -. Calibration & Regression Gate .-> D
 ```
 
 ---
@@ -85,6 +85,14 @@ python3 trace_rca.py \
 
 # Layer 1 deterministic rules only (0 Token cost)
 python3 trace_rca.py --env production --skip-judge
+
+# V2.0 Production Cascade: protected baseline + cross-family Stage-2 verifier + calibration + golden drafts
+python3 trace_rca.py --env production --hours 24 --limit 60 \
+  --baseline-reserve-ratio 0.2 \
+  --judge-model gpt-4o-mini \
+  --verifier-model claude-sonnet-4-5 \
+  --calibration-file reports/calibration.json \
+  --export-golden-drafts reports/golden-drafts.json
 ```
 
 ### 3. Run Golden Calibration Gate & Unit Tests
@@ -93,8 +101,12 @@ python3 trace_rca.py --env production --skip-judge
 # Offline unit tests (0 Token)
 python3 -m unittest test_trace_rca.py -v
 
-# Golden Calibration Gate (--layer1-only for 0-token CI; omit flag for full LLM judge replay)
-python3 golden_eval.py --golden golden_cases.example.json --profile profile.example.json --layer1-only
+# Golden Calibration Gate & export calibration.json (--layer1-only for 0-token CI)
+python3 golden_eval.py \
+  --golden golden_cases.example.json \
+  --profile profile.example.json \
+  --save-calibration reports/calibration.json \
+  --layer1-only
 ```
 
 ---

@@ -40,7 +40,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-SCRIPT_VERSION = "V1.5.2"
+SCRIPT_VERSION = "V2.0.0"
 DEFAULT_TAXONOMY_PATH = Path(__file__).resolve().parent / "taxonomy.example.json"
 DEFAULT_DEMO_PATH = Path(__file__).resolve().parent / "demo_traces.example.json"
 DEFAULT_PROFILE_EXAMPLE_PATH = Path(__file__).resolve().parent / "profile.example.json"
@@ -48,6 +48,9 @@ DEFAULT_ENV_PATH = Path(__file__).resolve().parent / ".env"
 DEFAULT_OUT_DIR = Path(__file__).resolve().parent / "reports"
 DEFAULT_OPENAI_BASE = "https://api.openai.com/v1"
 DEFAULT_JUDGE_MODEL = "gpt-4o-mini"
+DEFAULT_BASELINE_RESERVE_RATIO = 0.2
+DEFAULT_CASCADE_GRAY_ZONE = 0.75
+DEFAULT_CALIBRATION_MAX_AGE_DAYS = 30
 
 DEFAULT_SYNTHETIC_EXACT = {"prodcheck", "healthcheck", "smoke", "smoketest", "eval", "canary", "qa"}
 DEFAULT_SYNTHETIC_PREFIXES = ("prodcheck", "healthcheck", "smoke_", "smoke-", "eval_", "eval-", "test_", "test-", "qa_")
@@ -389,6 +392,136 @@ class OpenAIJudge:
         return json.loads(content)
 
 
+def detect_model_family(model_name: str) -> str:
+    """Infer coarse model vendor/family to warn against correlated same-family cascade errors."""
+    raw = (model_name or "").strip().lower()
+    if not raw:
+        return "unknown"
+    parts = [p for p in re.split(r"[/:\s]+", raw) if p]
+    for p in parts:
+        if p in ("openai", "anthropic", "google", "deepseek", "qwen", "meta", "mistral", "xai", "cohere"):
+            return p
+    slug = parts[-1] if parts else raw
+    if slug.startswith(("gpt-", "o1", "o3", "o4", "chatgpt")):
+        return "openai"
+    if "claude" in slug:
+        return "anthropic"
+    if "gemini" in slug:
+        return "google"
+    if "deepseek" in slug:
+        return "deepseek"
+    if "qwen" in slug:
+        return "qwen"
+    if "llama" in slug:
+        return "meta"
+    if "mistral" in slug or "mixtral" in slug:
+        return "mistral"
+    if "grok" in slug:
+        return "xai"
+    return slug.split("-", 1)[0]
+
+
+class CascadeJudge:
+    """
+    Two-stage cascade judge (cheap Stage-1 screener -> independent Stage-2 flagship verifier).
+    Stage-2 judges blind (without seeing Stage-1's verdict) to prevent anchoring/sycophancy bias.
+    """
+
+    def __init__(self, stage1_judge: Any, stage2_judge: Any, gray_zone_threshold: float = DEFAULT_CASCADE_GRAY_ZONE):
+        if not isinstance(gray_zone_threshold, (int, float)) or isinstance(gray_zone_threshold, bool) or not (0.0 <= gray_zone_threshold <= 1.0):
+            raise ValueError("gray_zone_threshold must be a float in [0.0, 1.0]")
+        self.stage1_judge = stage1_judge
+        self.stage2_judge = stage2_judge
+        self.gray_zone_threshold = float(gray_zone_threshold)
+        self.stage1_family = detect_model_family(getattr(stage1_judge, "model", ""))
+        self.stage2_family = detect_model_family(getattr(stage2_judge, "model", ""))
+        self.same_family_warning = (
+            self.stage1_family != "unknown"
+            and self.stage1_family == self.stage2_family
+        )
+        self.model = f"{getattr(stage1_judge, 'model', 'stage1')} -> {getattr(stage2_judge, 'model', 'stage2')}"
+
+    def judge_trace_with_audit(
+        self,
+        taxonomy: dict[str, Any],
+        trace_digest: dict[str, Any],
+        code_findings: list[dict[str, Any]],
+        profile: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        s1 = self.stage1_judge.judge_trace(taxonomy, trace_digest, code_findings, profile=profile)
+        s1_issue = bool(s1.get("has_issue"))
+        s1_cat = s1.get("primary_category") or ("OK" if not s1_issue else "UNKNOWN_NEW_FAILURE")
+        raw_conf = s1.get("confidence")
+        s1_conf = float(raw_conf) if isinstance(raw_conf, (int, float)) and not isinstance(raw_conf, bool) else None
+
+        escalate = False
+        escalation_reason = ""
+        if s1_issue and s1_cat != "OK":
+            escalate = True
+            escalation_reason = "stage1_flagged_issue"
+        elif s1_conf is not None and s1_conf < self.gray_zone_threshold:
+            escalate = True
+            escalation_reason = f"gray_zone_confidence<{self.gray_zone_threshold:.2f}"
+
+        audit: dict[str, Any] = {
+            "mode": "two_stage",
+            "stage1_model": getattr(self.stage1_judge, "model", ""),
+            "stage2_model": getattr(self.stage2_judge, "model", ""),
+            "stage1_family": self.stage1_family,
+            "stage2_family": self.stage2_family,
+            "same_family_warning": self.same_family_warning,
+            "stage1_has_issue": s1_issue,
+            "stage1_primary": s1_cat,
+            "stage1_confidence": s1_conf,
+            "escalated": escalate,
+            "escalation_reason": escalation_reason,
+            "stage2_has_issue": None,
+            "stage2_primary": "",
+            "stage2_confidence": None,
+            "disagreement": False,
+            "outcome": "stage1_pass",
+        }
+        if not escalate:
+            return s1, audit
+
+        try:
+            # Independent blind verification (do NOT leak Stage-1 verdict to prevent anchoring bias)
+            s2 = self.stage2_judge.judge_trace(taxonomy, trace_digest, code_findings, profile=profile)
+        except Exception as exc:
+            audit["outcome"] = "stage2_error_fallback"
+            audit["stage2_error"] = truncate_text(str(exc), 200)
+            return s1, audit
+
+        s2_issue = bool(s2.get("has_issue"))
+        s2_cat = s2.get("primary_category") or ("OK" if not s2_issue else "UNKNOWN_NEW_FAILURE")
+        raw_s2_conf = s2.get("confidence")
+        s2_conf = float(raw_s2_conf) if isinstance(raw_s2_conf, (int, float)) and not isinstance(raw_s2_conf, bool) else None
+
+        audit["stage2_has_issue"] = s2_issue
+        audit["stage2_primary"] = s2_cat
+        audit["stage2_confidence"] = s2_conf
+        audit["disagreement"] = (s1_issue != s2_issue) or (s1_issue and s2_issue and s1_cat != s2_cat)
+        if s1_issue and s2_issue:
+            audit["outcome"] = "stage2_confirmed"
+        elif s1_issue and not s2_issue:
+            audit["outcome"] = "stage2_overturned_fp"
+        elif not s1_issue and s2_issue:
+            audit["outcome"] = "stage2_caught_gray_fn"
+        else:
+            audit["outcome"] = "stage2_confirmed_ok"
+        return s2, audit
+
+    def judge_trace(
+        self,
+        taxonomy: dict[str, Any],
+        trace_digest: dict[str, Any],
+        code_findings: list[dict[str, Any]],
+        profile: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        verdict, _ = self.judge_trace_with_audit(taxonomy, trace_digest, code_findings, profile=profile)
+        return verdict
+
+
 def extract_message_text(msg: dict[str, Any]) -> str:
     """Support both OpenAI messages.content and OTel GenAI messages.parts[].content."""
     content = msg.get("content")
@@ -578,14 +711,24 @@ def sample_high_value_roots(
     latency_threshold: float = 8.5,
     include_synthetic: bool = False,
     profile: dict[str, Any] | None = None,
+    baseline_reserve_ratio: float | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, int]], dict[str, Any]]:
     """
     Five-tier high-value stratified sampler (0 Token):
       - Scans all window roots to produce an unbiased window_overview.
       - Excludes synthetic/probe traffic from the main judge quota by default.
-      - Allocates budget: T0 Explicit Issues (100%) -> T1 Active User Chats (priority 100%, cap 50%)
-        -> T2 Complex/Special Paths -> T3 Deduplicated Time-Balanced Baseline.
+      - Reserves a protected baseline quota (default 20%) so T0 error spikes never starve T3 (or T1 in chat-only apps).
+      - Allocates remaining budget: T0 Explicit Issues -> T1 Active User Chats -> T2 Complex/Special -> T3 Baseline.
     """
+    raw_ratio = (
+        baseline_reserve_ratio
+        if baseline_reserve_ratio is not None
+        else (profile or {}).get("baseline_reserve_ratio", DEFAULT_BASELINE_RESERVE_RATIO)
+    )
+    if not isinstance(raw_ratio, (int, float)) or isinstance(raw_ratio, bool) or not (0.0 <= float(raw_ratio) <= 0.8):
+        raise ValueError("baseline_reserve_ratio must be a float in [0.0, 0.8]")
+    reserve_ratio = float(raw_ratio)
+
     profiles = [_root_quick_profile(r, latency_threshold, profile) for r in all_roots]
     real_profiles = [p for p in profiles if p["traffic_type"] != "synthetic_check"]
     syn_profiles = [p for p in profiles if p["traffic_type"] == "synthetic_check"]
@@ -601,27 +744,6 @@ def sample_high_value_roots(
             tag = reason.split()[0] if reason.startswith(("等待", "高延迟")) else reason
             explicit_breakdown[tag] += 1
 
-    window_overview = {
-        "total_roots": len(profiles),
-        "real_user_total": len(real_profiles),
-        "real_user_chat_total": sum(1 for p in real_profiles if p["mode"] == "user_chat"),
-        "real_user_page_total": sum(1 for p in real_profiles if p["mode"] == "page_analysis"),
-        "real_user_unique_users": len({p["user_id"] for p in real_profiles if p["user_id"]}),
-        "real_user_explicit_issues": len(real_explicit_all),
-        "real_user_explicit_rate_pct": round(len(real_explicit_all) / len(real_profiles) * 100, 1) if real_profiles else 0.0,
-        "real_user_explicit_breakdown": dict(explicit_breakdown),
-        "synthetic_total": len(syn_profiles),
-        "synthetic_explicit_issues": len(syn_explicit_all),
-        "synthetic_sample_issues": [
-            {"trace_id": p["trace_id"], "root_id": p["root_id"], "user_id": p["user_id"], "latency_s": p["latency_s"], "reasons": p["explicit_reasons"]}
-            for p in syn_explicit_all[:8]
-        ],
-        "window_earliest": format_local_time(min(all_times)) if all_times else "",
-        "window_latest": format_local_time(max(all_times)) if all_times else "",
-        "real_earliest": format_local_time(min(real_times)) if real_times else "",
-        "real_latest": format_local_time(max(real_times)) if real_times else "",
-    }
-
     pool_t0: list[dict[str, Any]] = []
     pool_t1: list[dict[str, Any]] = []
     pool_t2: list[dict[str, Any]] = []
@@ -635,6 +757,34 @@ def sample_high_value_roots(
             pool_t2.append(p)
         else:
             pool_t3.append(p)
+
+    # Hard baseline reserve: protects normal non-explicit traffic (T3 first; T1 fallback in chat-only apps)
+    total_reserve = min(limit, int(limit * reserve_ratio))
+    t3_reserve = min(len(pool_t3), total_reserve)
+    t1_reserve = min(len(pool_t1), max(0, total_reserve - t3_reserve))
+
+    window_overview = {
+        "total_roots": len(profiles),
+        "real_user_total": len(real_profiles),
+        "real_user_chat_total": sum(1 for p in real_profiles if p["mode"] == "user_chat"),
+        "real_user_page_total": sum(1 for p in real_profiles if p["mode"] == "page_analysis"),
+        "real_user_unique_users": len({p["user_id"] for p in real_profiles if p["user_id"]}),
+        "real_user_explicit_issues": len(real_explicit_all),
+        "real_user_explicit_rate_pct": round(len(real_explicit_all) / len(real_profiles) * 100, 1) if real_profiles else 0.0,
+        "real_user_explicit_breakdown": dict(explicit_breakdown),
+        "baseline_reserve_ratio": reserve_ratio,
+        "baseline_reserved_slots": t3_reserve + t1_reserve,
+        "synthetic_total": len(syn_profiles),
+        "synthetic_explicit_issues": len(syn_explicit_all),
+        "synthetic_sample_issues": [
+            {"trace_id": p["trace_id"], "root_id": p["root_id"], "user_id": p["user_id"], "latency_s": p["latency_s"], "reasons": p["explicit_reasons"]}
+            for p in syn_explicit_all[:8]
+        ],
+        "window_earliest": format_local_time(min(all_times)) if all_times else "",
+        "window_latest": format_local_time(max(all_times)) if all_times else "",
+        "real_earliest": format_local_time(min(real_times)) if real_times else "",
+        "real_latest": format_local_time(max(real_times)) if real_times else "",
+    }
 
     selected: list[dict[str, Any]] = []
     selected_ids: set[str] = set()
@@ -651,13 +801,16 @@ def sample_high_value_roots(
         selected.append(r_copy)
         used_user_key[(p["user_id"], p["page_name"] or p["root_name"] or p["mode"])] += 1
 
-    # T0: Explicit hard issues (100% up to limit)
-    for p in pool_t0[:limit]:
+    # T0: Explicit hard issues (capped to preserve baseline reserve)
+    t0_cap = max(0, limit - t3_reserve - t1_reserve)
+    for p in pool_t0[:t0_cap]:
         add_item(p, "T0_EXPLICIT_ISSUE", "、".join(p["explicit_reasons"]))
 
-    # T1: Active user chats (priority 100%, up to 50% of budget when baseline exists)
+    # T1: Active user chats (respects T3 reserve, honors T1 fallback reserve in chat-only apps)
+    avail_before_t3 = max(0, limit - len(selected) - t3_reserve)
     t1_cap = max(10, limit // 2) if (pool_t2 or pool_t3) else limit
-    t1_quota = min(len(pool_t1), max(0, limit - len(selected)), t1_cap)
+    t1_cap = max(t1_cap, t1_reserve)
+    t1_quota = min(len(pool_t1), avail_before_t3, t1_cap)
     sess_counts = Counter(p["session_id"] for p in pool_t1 if p["session_id"])
     pool_t1_sorted = sorted(
         pool_t1,
@@ -669,20 +822,21 @@ def sample_high_value_roots(
         add_item(p, "T1_USER_CHAT", f"真实用户多轮对话({turns}轮)" if turns >= 2 else "真实用户主动提问")
 
     syn_picked = 0
-    if include_synthetic and syn_profiles and len(selected) < limit:
-        syn_quota = min(5, limit - len(selected), len(syn_profiles))
+    avail_before_t3 = max(0, limit - len(selected) - t3_reserve)
+    if include_synthetic and syn_profiles and avail_before_t3 > 0:
+        syn_quota = min(5, avail_before_t3, len(syn_profiles))
         syn_sorted = sorted(syn_profiles, key=lambda p: (1 if p["explicit_reasons"] else 0, p["start_time"]), reverse=True)
         for p in syn_sorted[:syn_quota]:
             add_item(p, "T4_SYNTHETIC_CHECK", "、".join(p["explicit_reasons"]) if p["explicit_reasons"] else "巡检测试抽样")
             syn_picked += 1
 
-    # T2: Complex / special paths (never exceed remaining budget)
-    rem = max(0, limit - len(selected))
-    t2_quota = min(len(pool_t2), rem, max(4, rem // 2)) if pool_t3 else min(len(pool_t2), rem)
+    # T2: Complex / special paths (never encroach on T3 reserved slots)
+    rem_before_t3 = max(0, limit - len(selected) - t3_reserve)
+    t2_quota = min(len(pool_t2), rem_before_t3, max(4, rem_before_t3 // 2)) if pool_t3 else min(len(pool_t2), rem_before_t3)
     for p in _round_robin_by_slot(pool_t2, t2_quota, user_key_cap=2, used_counts=used_user_key):
         add_item(p, "T2_COMPLEX_OR_SPECIAL", "、".join(p["special_reasons"]))
 
-    # T3: Deduplicated time-balanced baseline
+    # T3: Deduplicated time-balanced baseline (guaranteed >= t3_reserve slots)
     rem = max(0, limit - len(selected))
     if rem > 0 and pool_t3:
         left = [p for p in pool_t3 if p["trace_id"] not in selected_ids]
@@ -695,10 +849,19 @@ def sample_high_value_roots(
                 add_item(p, "T3_PAGE_BASELINE", "去重分时段基线(放宽至2条)")
         rem = max(0, limit - len(selected))
         if rem > 0:
-            leftovers = [p for p in (pool_t2 + pool_t3 + pool_t1) if p["trace_id"] not in selected_ids]
-            for p in leftovers[:rem]:
-                b = "T2_COMPLEX_OR_SPECIAL" if p in pool_t2 else ("T1_USER_CHAT" if p in pool_t1 else "T3_PAGE_BASELINE")
-                add_item(p, b, "低量窗口全量补齐")
+            left_t3 = [p for p in pool_t3 if p["trace_id"] not in selected_ids]
+            for p in left_t3[:rem]:
+                add_item(p, "T3_PAGE_BASELINE", "常规基线保底补齐")
+    rem = max(0, limit - len(selected))
+    if rem > 0:
+        leftovers = [p for p in (pool_t2 + pool_t3 + pool_t1 + pool_t0) if p["trace_id"] not in selected_ids]
+        for p in leftovers[:rem]:
+            b = (
+                "T0_EXPLICIT_ISSUE" if p in pool_t0 else
+                "T2_COMPLEX_OR_SPECIAL" if p in pool_t2 else
+                "T1_USER_CHAT" if p in pool_t1 else "T3_PAGE_BASELINE"
+            )
+            add_item(p, b, "低量窗口全量补齐")
 
     counts = Counter(r["_sampling_bucket"] for r in selected)
     sampling_stats = {
@@ -710,6 +873,302 @@ def sample_high_value_roots(
     }
     selected.sort(key=lambda r: r.get("startTime") or "", reverse=True)
     return selected, sampling_stats, window_overview
+
+
+def compute_weighted_global_estimate(sampling_buckets: list[dict[str, Any]]) -> dict[str, Any]:
+    """
+    Reconstruct unbiased global real-user issue rate by weighting each sampled bucket's
+    issue rate by its true population share (excludes T4 synthetic probe traffic).
+    """
+    real_ids = {"T0_EXPLICIT_ISSUE", "T1_USER_CHAT", "T2_COMPLEX_OR_SPECIAL", "T3_PAGE_BASELINE"}
+    real_buckets = [b for b in sampling_buckets if b.get("bucket") in real_ids]
+    real_user_pool = sum(int(b.get("pool") or 0) for b in real_buckets)
+    total_sampled_real = sum(int(b.get("sampled") or 0) for b in real_buckets)
+    covered_pool = sum(int(b.get("pool") or 0) for b in real_buckets if int(b.get("sampled") or 0) > 0 and int(b.get("pool") or 0) > 0)
+    unsampled = [b["bucket"] for b in real_buckets if int(b.get("pool") or 0) > 0 and int(b.get("sampled") or 0) == 0]
+
+    weighted_issues_est = 0.0
+    for b in real_buckets:
+        pool = int(b.get("pool") or 0)
+        sampled = int(b.get("sampled") or 0)
+        issues = int(b.get("issues") or 0)
+        if pool > 0 and sampled > 0:
+            weighted_issues_est += pool * (issues / sampled)
+
+    weighted_rate_pct = round(weighted_issues_est / covered_pool * 100.0, 1) if covered_pool > 0 else 0.0
+    coverage_pct = round(covered_pool / real_user_pool * 100.0, 1) if real_user_pool > 0 else 100.0
+    return {
+        "real_user_pool": real_user_pool,
+        "covered_pool": covered_pool,
+        "total_sampled_real": total_sampled_real,
+        "coverage_pct": coverage_pct,
+        "unsampled_buckets": unsampled,
+        "weighted_issues_estimate": round(weighted_issues_est, 1),
+        "weighted_issue_rate_pct": weighted_rate_pct,
+    }
+
+
+def calibrate_issue_rate(
+    raw_rate_pct: float,
+    calibration_data: dict[str, Any],
+    current_judge_model: str = "",
+    current_verifier_model: str = "",
+    current_taxonomy_version: str = "",
+    max_age_days: int = DEFAULT_CALIBRATION_MAX_AGE_DAYS,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """
+    Rogan-Gladen bias correction:
+      pi = (p_hat - (1 - TNR)) / (TPR + TNR - 1)
+    Also checks model / verifier / taxonomy / age drift so stale calibrations warn loudly.
+    """
+    tpr = float(calibration_data.get("tpr", 0.0))
+    tnr = float(calibration_data.get("tnr", 0.0))
+    pos_count = int(calibration_data.get("pos_count", 0))
+    neg_count = int(calibration_data.get("neg_count", 0))
+    youden_j = tpr + tnr - 1.0
+
+    cal_judge = str(calibration_data.get("judge_model") or "").strip()
+    cal_verifier = str(calibration_data.get("verifier_model") or "").strip()
+    cal_tax = str(calibration_data.get("taxonomy_version") or "").strip()
+    cal_at_str = str(calibration_data.get("calibrated_at") or "").strip()
+
+    drift_warnings: list[str] = []
+    if cal_judge and current_judge_model and current_judge_model != "SKIP" and cal_judge != current_judge_model:
+        drift_warnings.append(f"裁判模型已变更（校准时: {cal_judge} → 当前: {current_judge_model}）")
+    if (cal_verifier or current_verifier_model) and cal_verifier != current_verifier_model:
+        drift_warnings.append(f"二级复核模型配置已变更（校准时: {cal_verifier or '无'} → 当前: {current_verifier_model or '无'}）")
+    if cal_tax and current_taxonomy_version and cal_tax != current_taxonomy_version:
+        drift_warnings.append(f"错误分类表版本已变更（校准时: {cal_tax} → 当前: {current_taxonomy_version}）")
+
+    age_days: int | None = None
+    if cal_at_str:
+        try:
+            cal_dt = datetime.fromisoformat(cal_at_str.replace("Z", "+00:00"))
+            if cal_dt.tzinfo is None:
+                cal_dt = cal_dt.replace(tzinfo=timezone.utc)
+            ref_now = now_utc or datetime.now(timezone.utc)
+            age_days = max(0, int((ref_now - cal_dt).total_seconds() // 86400))
+            if age_days > max_age_days:
+                drift_warnings.append(f"校准参数已超过 {age_days} 天未复校（阈值 {max_age_days} 天），存在线上分布漂移风险")
+        except ValueError:
+            drift_warnings.append(f"校准时间格式异常（{cal_at_str}），建议重新校准")
+
+    sample_size_note = ""
+    if pos_count < 20 or neg_count < 20:
+        sample_size_note = f"黄金考卷样本量偏小（正例 {pos_count} / 负例 {neg_count}），建议扩充至各 ≥ 30 题以提高校准稳健度"
+
+    if youden_j <= 0.05:
+        return {
+            "status": "uncalibratable",
+            "reason": f"裁判区分度过低（TPR={tpr:.2f}, TNR={tnr:.2f}, J={youden_j:.2f} <= 0.05），无法进行统计校准",
+            "raw_rate_pct": round(raw_rate_pct, 1),
+            "calibrated_rate_pct": None,
+            "tpr": tpr,
+            "tnr": tnr,
+            "youden_j": round(youden_j, 3),
+            "is_stale": bool(drift_warnings),
+            "drift_warnings": drift_warnings,
+            "sample_size_note": sample_size_note,
+            "calibrated_at": cal_at_str,
+        }
+
+    p_hat = raw_rate_pct / 100.0
+    pi_raw = (p_hat - (1.0 - tnr)) / youden_j
+    clamped_low = pi_raw < 0.0
+    clamped_high = pi_raw > 1.0
+    pi = max(0.0, min(1.0, pi_raw))
+
+    return {
+        "status": "ok",
+        "raw_rate_pct": round(raw_rate_pct, 1),
+        "calibrated_rate_pct": round(pi * 100.0, 1),
+        "unclamped_rate_pct": round(pi_raw * 100.0, 1),
+        "clamped_low": clamped_low,
+        "clamped_high": clamped_high,
+        "tpr": tpr,
+        "tnr": tnr,
+        "youden_j": round(youden_j, 3),
+        "pos_count": pos_count,
+        "neg_count": neg_count,
+        "is_stale": bool(drift_warnings),
+        "drift_warnings": drift_warnings,
+        "sample_size_note": sample_size_note,
+        "calibrated_at": cal_at_str,
+        "age_days": age_days,
+    }
+
+
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_SECRET_RE = re.compile(
+    r"(?:Bearer\s+[A-Za-z0-9._\-]{16,}|(?:sk|pk)(?:-[A-Za-z0-9_]+)?-[A-Za-z0-9]{16,})"
+)
+_LONG_DIGITS_RE = re.compile(r"(?<!\d)\d{11,19}(?!\d)")
+
+
+def redact_sensitive_text(text: str) -> str:
+    """Scrub emails, API keys/Bearer tokens, and phone/card-like digit sequences from draft fixtures."""
+    if not text:
+        return text
+    cleaned = _SECRET_RE.sub("[REDACTED_SECRET]", text)
+    cleaned = _EMAIL_RE.sub("[REDACTED_EMAIL]", cleaned)
+    cleaned = _LONG_DIGITS_RE.sub("[REDACTED_NUM]", cleaned)
+    return cleaned
+
+
+def _redact_obj(val: Any) -> Any:
+    if isinstance(val, str):
+        return redact_sensitive_text(val)
+    if isinstance(val, list):
+        return [_redact_obj(v) for v in val]
+    if isinstance(val, dict):
+        return {k: _redact_obj(v) for k, v in val.items()}
+    return val
+
+
+def build_golden_draft_pack(
+    results: list[dict[str, Any]],
+    digests_by_id: dict[str, dict[str, Any]],
+    max_cases: int = 30,
+    target_negative_ratio: float = 0.4,
+) -> dict[str, Any]:
+    """
+    Nominate high-value redacted candidate traces for human-in-the-loop golden set expansion:
+      1. Cascade disagreement cases (highest signal: cheap & flagship judges disagreed)
+      2. Diverse confirmed positive issues (P0 -> P1 -> P2, balanced across categories)
+      3. Healthy baseline negatives (ensures TNR calibration stays balanced)
+    Every case is locked with review_status='PENDING_HUMAN_REVIEW' until a human verifies it.
+    """
+    sev_rank = {"P0": 0, "P1": 1, "P2": 2, "NONE": 3}
+    disagreements = [
+        r for r in results
+        if isinstance(r.get("cascade_audit"), dict) and r["cascade_audit"].get("disagreement")
+    ]
+    disagreements.sort(key=lambda r: (sev_rank.get(r.get("severity", "NONE"), 3), r.get("trace_id", "")))
+
+    disagree_ids = {r["trace_id"] for r in disagreements}
+    positives = [r for r in results if r.get("has_issue") and r["trace_id"] not in disagree_ids]
+    positives.sort(key=lambda r: (sev_rank.get(r.get("severity", "NONE"), 3), -(r.get("latency_s") or 0)))
+
+    # Round-robin positives across categories so one repeated error doesn't crowd out other failure modes
+    by_cat: dict[str, list[dict[str, Any]]] = {}
+    for r in positives:
+        by_cat.setdefault(r.get("primary_category") or "UNKNOWN", []).append(r)
+    pos_balanced: list[dict[str, Any]] = []
+    while by_cat:
+        for cat in list(by_cat.keys()):
+            pos_balanced.append(by_cat[cat].pop(0))
+            if not by_cat[cat]:
+                del by_cat[cat]
+
+    negatives = [r for r in results if not r.get("has_issue") and r["trace_id"] not in disagree_ids]
+    bucket_pref = {"T3_PAGE_BASELINE": 0, "T1_USER_CHAT": 1, "T2_COMPLEX_OR_SPECIAL": 2, "T0_EXPLICIT_ISSUE": 3}
+    negatives.sort(key=lambda r: (bucket_pref.get(r.get("sampling_bucket") or "", 9), r.get("trace_id", "")))
+
+    neg_target = max(1, int(max_cases * target_negative_ratio)) if negatives else 0
+    chosen: list[tuple[dict[str, Any], str]] = []
+    chosen_ids: set[str] = set()
+
+    def take(r: dict[str, Any], reason: str) -> None:
+        tid = r["trace_id"]
+        if tid in chosen_ids or tid not in digests_by_id or len(chosen) >= max_cases:
+            return
+        chosen_ids.add(tid)
+        chosen.append((r, reason))
+
+    # 1. Disagreements first (up to max_cases - min(len(negatives), neg_target))
+    pos_budget = max(1, max_cases - min(len(negatives), neg_target)) if max_cases > 1 else max_cases
+    for r in disagreements:
+        if len(chosen) >= pos_budget:
+            break
+        take(r, "cascade_disagreement")
+
+    # 2. Confirmed issues
+    for r in pos_balanced:
+        if len(chosen) >= pos_budget:
+            break
+        take(r, "confirmed_issue")
+
+    # 3. Healthy negatives for balanced TNR coverage
+    for r in negatives:
+        if len(chosen) >= max_cases:
+            break
+        take(r, "healthy_baseline")
+
+    # 4. Backfill remaining slots if negatives were scarce
+    for r in disagreements + pos_balanced:
+        if len(chosen) >= max_cases:
+            break
+        take(r, "cascade_disagreement" if r["trace_id"] in disagree_ids else "confirmed_issue")
+
+    cases: list[dict[str, Any]] = []
+    for idx, (r, reason) in enumerate(chosen, 1):
+        raw_digest = digests_by_id[r["trace_id"]]
+        clean_digest = _redact_obj({
+            "trace_id": f"draft-trace-{idx:03d}",
+            "root_id": f"draft-root-{idx:03d}",
+            "root_name": raw_digest.get("root_name", ""),
+            "user_id": f"draft_user_{idx:03d}",
+            "session_id": f"draft_sess_{idx:03d}",
+            "start_time": raw_digest.get("start_time", ""),
+            "latency_s": raw_digest.get("latency_s", 0.0),
+            "outcome": raw_digest.get("outcome", "ok"),
+            "status_message": raw_digest.get("status_message", ""),
+            "question": raw_digest.get("question", ""),
+            "final_output": raw_digest.get("final_output", ""),
+            "spans": raw_digest.get("spans", []),
+        })
+        if raw_digest.get("llm_context"):
+            clean_digest["llm_context"] = _redact_obj(raw_digest["llm_context"])
+        if raw_digest.get("page_context"):
+            clean_digest["page_context"] = _redact_obj(raw_digest["page_context"])
+
+        reason_cn = {
+            "cascade_disagreement": "初筛与复核裁判存在分歧（最高标注价值），请人工终裁",
+            "confirmed_issue": f"模型/规则检出 {r.get('severity')} 异常 ({r.get('primary_category')})，请人工确认真伪",
+            "healthy_baseline": "健康基线负例候选（用于校验防误报率 TNR），请人工确认确实无缺陷",
+        }[reason]
+        polarity = (
+            "needs_review" if reason == "cascade_disagreement"
+            else ("positive_candidate" if reason == "confirmed_issue" else "negative_candidate")
+        )
+        cases.append({
+            "case_id": f"DRAFT_{idx:02d}_{reason}",
+            "review_status": "PENDING_HUMAN_REVIEW",
+            "draft_reason": reason,
+            "polarity": polarity,
+            "note": reason_cn,
+            "check_layer": "both",
+            "machine_suggestion": {
+                "has_issue": bool(r.get("has_issue")),
+                "severity": r.get("severity", "NONE"),
+                "primary_category": r.get("primary_category", "OK"),
+                "causal_chain": redact_sensitive_text(r.get("causal_chain", "")),
+                "cascade_audit": r.get("cascade_audit"),
+            },
+            "expected": {
+                "has_issue": None,
+                "primary_category": "",
+                "must_include_categories": [],
+                "forbidden_categories": [],
+            },
+            "digest": clean_digest,
+        })
+
+    return {
+        "version": f"draft-{datetime.now(timezone.utc).strftime('%Y%m%d')}",
+        "description": (
+            "由 agent-trace-rca 自动脱敏提名的黄金考卷草稿。"
+            "人工核对每条 digest 后，填写 expected 并把 review_status 改为 APPROVED，方可合并进只读黄金考卷。"
+        ),
+        "stats": {
+            "total_candidates": len(cases),
+            "cascade_disagreements": sum(1 for c in cases if c["draft_reason"] == "cascade_disagreement"),
+            "confirmed_issues": sum(1 for c in cases if c["draft_reason"] == "confirmed_issue"),
+            "healthy_baselines": sum(1 for c in cases if c["draft_reason"] == "healthy_baseline"),
+        },
+        "cases": cases,
+    }
 
 
 def build_trace_digest(root: dict[str, Any], obs_list: list[dict[str, Any]], profile: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -926,6 +1385,7 @@ def merge_attribution(
     digest: dict[str, Any],
     code_findings: list[dict[str, Any]],
     judge_result: dict[str, Any] | None,
+    cascade_audit: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     sev_rank = {"P0": 0, "P1": 1, "P2": 2, "NONE": 3}
     all_issues: list[dict[str, Any]] = []
@@ -1010,6 +1470,8 @@ def merge_attribution(
         base["judge_reasoning"] = judge_reasoning
     if judge_dropped_reason:
         base["judge_dropped_reason"] = judge_dropped_reason
+    if cascade_audit:
+        base["cascade_audit"] = cascade_audit
 
     if not all_issues:
         base.update({
@@ -1124,6 +1586,9 @@ def render_html_report(
     window_overview: dict[str, Any] | None = None,
     sampling_buckets: list[dict[str, Any]] | None = None,
     profile: dict[str, Any] | None = None,
+    weighted_estimate: dict[str, Any] | None = None,
+    calibration_estimate: dict[str, Any] | None = None,
+    cascade_summary: dict[str, Any] | None = None,
 ) -> str:
     cat_map = {c["id"]: c["name"] for c in taxonomy["categories"]}
     total = len(results)
@@ -1141,6 +1606,9 @@ def render_html_report(
     clusters = build_root_cause_clusters(issues, cat_map, profile)
     wo = window_overview or {}
     buckets = sampling_buckets or []
+    we = weighted_estimate or (compute_weighted_global_estimate(buckets) if buckets else None)
+    ce = calibration_estimate
+    cs = cascade_summary
 
     target_labels = {
         "system_prompt": "System Prompt 约束",
@@ -1371,6 +1839,62 @@ def render_html_report(
     {syn_health_html}
   </div>"""
 
+    alert_banners: list[str] = []
+    if we and we.get("unsampled_buckets"):
+        unsampled_lbls = "、".join(BUCKET_META.get(b, {"short": b})["short"] for b in we["unsampled_buckets"])
+        alert_banners.append(
+            f"⚠️ <strong>部分流量分桶未抽样：</strong>{html.escape(unsampled_lbls)} 抽样数为 0，"
+            f"当前加权大盘仅覆盖 <strong>{we['coverage_pct']:.1f}%</strong> 真实流量。"
+        )
+    if cs and cs.get("same_family_warning"):
+        alert_banners.append(
+            f"⚠️ <strong>同源模型共振提醒：</strong>初筛裁判（<code>{html.escape(cs.get('stage1_model', ''))}</code>）与复核裁判"
+            f"（<code>{html.escape(cs.get('stage2_model', ''))}</code>）属于同一模型家族（{html.escape(cs.get('stage1_family', ''))}），"
+            "存在同源误杀共振风险，建议跨模型家族配置。"
+        )
+    if ce and ce.get("drift_warnings"):
+        w_text = "；".join(ce["drift_warnings"])
+        alert_banners.append(
+            f"⚠️ <strong>校准漂移提醒：</strong>{html.escape(w_text)}。请重跑 <code>golden_eval.py --save-calibration</code> 复校。"
+        )
+    if ce and ce.get("sample_size_note"):
+        alert_banners.append(f"ℹ️ <strong>样本量提示：</strong>{html.escape(ce['sample_size_note'])}。")
+
+    alert_banner_html = ""
+    if alert_banners:
+        alert_banner_html = (
+            "<div class='warn-box'>"
+            + "".join(f"<div class='warn-line'>{line}</div>" for line in alert_banners)
+            + "</div>"
+        )
+
+    weighted_kpi_val = f"{we['weighted_issue_rate_pct']:.1f}%" if we and we.get("covered_pool", 0) > 0 else f"{issue_rate:.1f}%"
+    weighted_kpi_sub = (
+        f"按真实各桶占比加权还原（覆盖 {we['coverage_pct']:.1f}% 流量）；原始抽检 {issue_rate:.1f}%"
+        if we and we.get("covered_pool", 0) > 0
+        else f"通过 {ok_count} / 总抽检 {total}（P0:{p0_cnt} · P1:{p1_cnt} · P2:{p2_cnt}）"
+    )
+    if ce and ce.get("status") == "ok" and ce.get("calibrated_rate_pct") is not None:
+        cal_badge = "（已去皮校准）" if not ce.get("is_stale") else "（校准已过期）"
+        weighted_kpi_val = f"{ce['calibrated_rate_pct']:.1f}%"
+        weighted_kpi_sub = (
+            f"校准前加权原始率 {ce['raw_rate_pct']:.1f}% · 金标 TPR={ce['tpr']*100:.0f}% / TNR={ce['tnr']*100:.0f}% {cal_badge}"
+        )
+
+    if cs and cs.get("enabled"):
+        judge_kpi_label = "双级裁判漏斗（初筛 → 旗舰复核）"
+        judge_kpi_val = f"{cs['escalated']} / {cs['stage1_total']}"
+        judge_kpi_sub = (
+            f"旗舰复核推翻误杀 {cs['overturned_fp']} 条 · 灰区捞回漏报 {cs['caught_gray_fn']} 条 · 分歧 {cs['disagreements']} 条"
+        )
+    else:
+        judge_kpi_label = "检出来源（硬规则 / AI 裁判）"
+        judge_kpi_val = (
+            f"{sum(1 for r in issues if any(i['source']=='代码规则' for i in r['issues']))} / "
+            f"{sum(1 for r in issues if any(i['source']=='AI 裁判' for i in r['issues']))}"
+        )
+        judge_kpi_sub = "硬规则零成本兜底，裁判抓语义软缺陷"
+
     real_total_disp = wo.get("real_user_total", total)
     exp_cnt_disp = wo.get("real_user_explicit_issues", 0)
     exp_rate_disp = wo.get("real_user_explicit_rate_pct", 0.0)
@@ -1422,6 +1946,8 @@ def render_html_report(
   .b-t2 {{ background: #fff7ed; color: #c2410c; border: 1px solid #fed7aa; }}
   .b-t3 {{ background: #f0f9ff; color: #0369a1; border: 1px solid #bae6fd; }}
   .syn-bar {{ margin-top: 12px; padding: 10px 14px; border-radius: 8px; background: #faf5ff; border: 1px solid #e9d5ff; font-size: 13px; color: #581c87; }}
+  .warn-box {{ margin-bottom: 16px; padding: 12px 16px; border-radius: 10px; background: #fffbeb; border: 1px solid #fcd34d; border-left: 4px solid #d97706; font-size: 13px; color: #92400e; }}
+  .warn-line {{ margin: 4px 0; }}
   code {{ background: #f3f4f6; padding: 1px 5px; border-radius: 4px; font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }}
   .case-card {{ border: 1px solid var(--border); border-radius: 12px; margin-bottom: 16px; overflow: hidden; background: #fff; }}
   .case-card.sev-p0 {{ border-left: 4px solid var(--p0); }}
@@ -1479,6 +2005,7 @@ def render_html_report(
     </div>
   </div>
 
+  {alert_banner_html}
   <div class="kpi-grid">
     <div class="kpi">
       <div class="label">窗口全量真实用户（无偏大盘）</div>
@@ -1486,14 +2013,14 @@ def render_html_report(
       <div class="sub">0 Token 显性硬异常 {exp_cnt_disp} 条（{exp_rate_disp:.1f}%）</div>
     </div>
     <div class="kpi">
-      <div class="label">抽检健康通过率</div>
-      <div class="val" style="color:var(--ok)">{pass_rate:.1f}%</div>
-      <div class="sub">通过 {ok_count} / 总抽检 {total}（P0:{p0_cnt} · P1:{p1_cnt} · P2:{p2_cnt}）</div>
+      <div class="label">{'校准后估计真实异常率' if (ce and ce.get('status') == 'ok') else '加权还原大盘异常率'}</div>
+      <div class="val" style="color:{'var(--p1)' if issues else 'var(--ok)'}">{weighted_kpi_val}</div>
+      <div class="sub">{html.escape(weighted_kpi_sub)}</div>
     </div>
     <div class="kpi">
-      <div class="label">检出来源（硬规则 / AI 裁判）</div>
-      <div class="val">{sum(1 for r in issues if any(i['source']=='代码规则' for i in r['issues']))} / {sum(1 for r in issues if any(i['source']=='AI 裁判' for i in r['issues']))}</div>
-      <div class="sub">硬规则零成本兜底，裁判抓语义软缺陷</div>
+      <div class="label">{html.escape(judge_kpi_label)}</div>
+      <div class="val">{judge_kpi_val}</div>
+      <div class="sub">{html.escape(judge_kpi_sub)}</div>
     </div>
     <div class="kpi">
       <div class="label">共性根因簇 / 头号落点</div>
@@ -1568,6 +2095,36 @@ function filterRows(mode, btn) {{
 </html>"""
 
 
+def summarize_cascade_audits(
+    results: list[dict[str, Any]],
+    stage1_model: str = "",
+    stage2_model: str = "",
+) -> dict[str, Any] | None:
+    audits = [r["cascade_audit"] for r in results if isinstance(r.get("cascade_audit"), dict)]
+    if not audits:
+        return None
+    s1_m = stage1_model or audits[0].get("stage1_model", "")
+    s2_m = stage2_model or audits[0].get("stage2_model", "")
+    s1_fam = detect_model_family(s1_m)
+    s2_fam = detect_model_family(s2_m)
+    return {
+        "enabled": True,
+        "stage1_model": s1_m,
+        "stage2_model": s2_m,
+        "stage1_family": s1_fam,
+        "stage2_family": s2_fam,
+        "same_family_warning": (s1_fam != "unknown" and s1_fam == s2_fam),
+        "stage1_total": len(audits),
+        "escalated": sum(1 for a in audits if a.get("escalated")),
+        "confirmed_issue": sum(1 for a in audits if a.get("outcome") == "stage2_confirmed"),
+        "overturned_fp": sum(1 for a in audits if a.get("outcome") == "stage2_overturned_fp"),
+        "caught_gray_fn": sum(1 for a in audits if a.get("outcome") == "stage2_caught_gray_fn"),
+        "confirmed_ok": sum(1 for a in audits if a.get("outcome") == "stage2_confirmed_ok"),
+        "error_fallback": sum(1 for a in audits if a.get("outcome") == "stage2_error_fallback"),
+        "disagreements": sum(1 for a in audits if a.get("disagreement")),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=f"agent-trace-rca ({SCRIPT_VERSION}): Generic Automated RCA for Langfuse v4 Traces")
     parser.add_argument("--env", default="production", help="Langfuse environment filter (empty for all)")
@@ -1576,12 +2133,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--profile", type=Path, default=None, help="Optional domain profile JSON (declarative rules/roots/URLs)")
     parser.add_argument("--hours", type=int, default=24, help="Lookback window in hours (default: 24)")
     parser.add_argument("--limit", type=int, default=40, help="Max high-value traces to sample (default: 40)")
+    parser.add_argument("--baseline-reserve-ratio", type=float, default=None, help="Protected quota ratio [0.0-0.8] reserved for non-explicit baseline (default: 0.2)")
     parser.add_argument("--max-scan", type=int, default=600, help="Max roots per name to scan in Layer 0 (default: 600)")
     parser.add_argument("--include-synthetic", action="store_true", help="Include up to 5 synthetic/probe traces in judge budget")
-    parser.add_argument("--judge-model", default="", help=f"OpenAI-compatible judge model (default: env or {DEFAULT_JUDGE_MODEL})")
-    parser.add_argument("--reasoning-effort", default="low", choices=["none", "low", "medium"], help="Reasoning effort for reasoning models")
+    parser.add_argument("--judge-model", default="", help=f"Stage-1 OpenAI-compatible judge model (default: env or {DEFAULT_JUDGE_MODEL})")
+    parser.add_argument("--reasoning-effort", default="low", choices=["none", "low", "medium"], help="Reasoning effort for Stage-1 reasoning models")
+    parser.add_argument("--verifier-model", default="", help="Optional Stage-2 flagship verifier model for two-stage cascade (cross-family recommended)")
+    parser.add_argument("--verifier-base-url", default="", help="Optional OpenAI-compatible base URL for Stage-2 verifier")
+    parser.add_argument("--verifier-reasoning-effort", default="medium", choices=["none", "low", "medium"], help="Reasoning effort for Stage-2 verifier")
+    parser.add_argument("--cascade-gray-zone", type=float, default=DEFAULT_CASCADE_GRAY_ZONE, help="Escalate Stage-1 OK verdicts with confidence below this threshold to Stage-2 (default: 0.75)")
     parser.add_argument("--skip-judge", action="store_true", help="Run Layer 1 deterministic rules only (0 token cost)")
     parser.add_argument("--latency-threshold", type=float, default=8.5, help="High latency threshold in seconds")
+    parser.add_argument("--calibration-file", type=Path, default=None, help="Optional calibration JSON exported by golden_eval.py --save-calibration")
+    parser.add_argument("--calibration-max-age-days", type=int, default=DEFAULT_CALIBRATION_MAX_AGE_DAYS, help="Max age in days before flagging calibration drift (default: 30)")
+    parser.add_argument("--export-golden-drafts", type=Path, default=None, help="Optional output path to export redacted human-review golden draft candidates JSON")
+    parser.add_argument("--golden-drafts-limit", type=int, default=30, help="Max golden draft candidates to export (default: 30)")
     parser.add_argument("--env-file", type=Path, default=DEFAULT_ENV_PATH, help="Path to .env file")
     parser.add_argument("--taxonomy", type=Path, default=DEFAULT_TAXONOMY_PATH, help="Path to Error Taxonomy JSON")
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Report output directory")
@@ -1612,6 +2178,22 @@ def main(argv: list[str] | None = None) -> int:
     openai_base = env_vars.get("OPENAI_BASE_URL") or os.environ.get("OPENAI_BASE_URL") or DEFAULT_OPENAI_BASE
     judge_model = args.judge_model or env_vars.get("OPENAI_JUDGE_MODEL") or profile.get("default_judge_model") or DEFAULT_JUDGE_MODEL
 
+    verifier_model = (
+        args.verifier_model
+        or env_vars.get("VERIFIER_JUDGE_MODEL")
+        or os.environ.get("VERIFIER_JUDGE_MODEL", "")
+        or env_vars.get("OPENAI_VERIFIER_MODEL")
+        or os.environ.get("OPENAI_VERIFIER_MODEL", "")
+        or profile.get("default_verifier_model", "")
+    )
+    verifier_key = env_vars.get("VERIFIER_API_KEY") or os.environ.get("VERIFIER_API_KEY") or openai_key
+    verifier_base = (
+        args.verifier_base_url
+        or env_vars.get("VERIFIER_BASE_URL")
+        or os.environ.get("VERIFIER_BASE_URL")
+        or openai_base
+    )
+
     trace_ui_tpl = (
         env_vars.get("TRACE_UI_URL_TEMPLATE")
         or os.environ.get("TRACE_UI_URL_TEMPLATE")
@@ -1633,6 +2215,13 @@ def main(argv: list[str] | None = None) -> int:
 
     with args.taxonomy.open("r", encoding="utf-8") as f:
         taxonomy = json.load(f)
+
+    calibration_data = None
+    if args.calibration_file:
+        if not args.calibration_file.exists():
+            print(f"ERROR: Calibration file not found: {args.calibration_file}", file=sys.stderr)
+            return 1
+        calibration_data = json.loads(args.calibration_file.read_text(encoding="utf-8"))
 
     if args.root_names:
         root_names = [x.strip() for x in args.root_names.split(",") if x.strip()]
@@ -1656,10 +2245,12 @@ def main(argv: list[str] | None = None) -> int:
         latency_threshold=args.latency_threshold,
         include_synthetic=args.include_synthetic,
         profile=profile,
+        baseline_reserve_ratio=args.baseline_reserve_ratio,
     )
     print(
         f"      Scanned {window_overview['total_roots']} roots (real={window_overview['real_user_total']}, "
-        f"synthetic={window_overview['synthetic_total']}, span={window_overview['real_earliest']}~{window_overview['real_latest']}, {time.time()-t0:.1f}s)"
+        f"synthetic={window_overview['synthetic_total']}, reserve={window_overview['baseline_reserved_slots']}, "
+        f"span={window_overview['real_earliest']}~{window_overview['real_latest']}, {time.time()-t0:.1f}s)"
     )
     print(
         f"      Selected {len(roots)}: "
@@ -1686,21 +2277,40 @@ def main(argv: list[str] | None = None) -> int:
                 obs = [r]
             digests.append(build_trace_digest(r, obs, profile=profile))
     digests.sort(key=lambda d: d.get("start_time") or "", reverse=True)
+    digests_by_id = {d["trace_id"]: d for d in digests}
     print(f"      Subtrees ready ({time.time()-t1:.1f}s)")
 
-    print(f"[3/4] Running Layer 1 rules + Layer 2 RCA Judge (model={'SKIP' if (args.skip_judge or not openai_key) else judge_model})...")
+    stage1_judge = None if args.skip_judge or not openai_key else OpenAIJudge(openai_key, openai_base, judge_model, reasoning_effort=args.reasoning_effort)
+    cascade_judge: CascadeJudge | None = None
+    active_verifier_model = ""
+    if stage1_judge and verifier_model and verifier_key:
+        stage2_judge = OpenAIJudge(verifier_key, verifier_base, verifier_model, reasoning_effort=args.verifier_reasoning_effort)
+        cascade_judge = CascadeJudge(stage1_judge, stage2_judge, gray_zone_threshold=args.cascade_gray_zone)
+        active_verifier_model = verifier_model
+        if cascade_judge.same_family_warning:
+            print(
+                f"      WARN: Stage-1 ({judge_model}) and Stage-2 ({verifier_model}) belong to the same model family "
+                f"({cascade_judge.stage1_family}); consider cross-family verification to avoid correlated false positives.",
+                file=sys.stderr,
+            )
+
+    judge_label = "SKIP" if not stage1_judge else (cascade_judge.model if cascade_judge else judge_model)
+    print(f"[3/4] Running Layer 1 rules + Layer 2 RCA Judge (model={judge_label})...")
     t2 = time.time()
-    judge = None if args.skip_judge or not openai_key else OpenAIJudge(openai_key, openai_base, judge_model, reasoning_effort=args.reasoning_effort)
 
     def eval_one(d: dict[str, Any]) -> dict[str, Any]:
         l1 = run_layer1_rules(d, latency_threshold=args.latency_threshold, profile=profile)
         l2 = None
-        if judge and (d.get("outcome") or "").lower() == "ok" and d.get("final_output"):
+        audit = None
+        if stage1_judge and (d.get("outcome") or "").lower() == "ok" and d.get("final_output"):
             try:
-                l2 = judge.judge_trace(taxonomy, d, l1, profile=profile)
+                if cascade_judge is not None:
+                    l2, audit = cascade_judge.judge_trace_with_audit(taxonomy, d, l1, profile=profile)
+                else:
+                    l2 = stage1_judge.judge_trace(taxonomy, d, l1, profile=profile)
             except Exception as e:
                 print(f"      WARN judge failed tid={d['trace_id'][:10]}: {e}", file=sys.stderr)
-        return merge_attribution(d, l1, l2)
+        return merge_attribution(d, l1, l2, cascade_audit=audit)
 
     results: list[dict[str, Any]] = []
     with ThreadPoolExecutor(max_workers=args.workers) as ex:
@@ -1716,13 +2326,15 @@ def main(argv: list[str] | None = None) -> int:
 
     meta = {
         "script_version": SCRIPT_VERSION,
-        "sampling_strategy": "stratified_high_value_v1",
+        "sampling_strategy": "stratified_high_value_v2_reserved_baseline",
         "report_title": profile.get("report_title") or "AI Agent 自动评测与轨迹归因报告",
         "report_date": today_str,
         "env": args.env,
         "hours": args.hours,
         "since_iso": since_iso,
-        "judge_model": "SKIP" if not judge else judge_model,
+        "judge_model": judge_label,
+        "stage1_model": "SKIP" if not stage1_judge else judge_model,
+        "verifier_model": active_verifier_model,
         "reasoning_effort": args.reasoning_effort,
         "taxonomy_version": taxonomy.get("version", "v1"),
         "trace_ui_url_template": trace_ui_tpl,
@@ -1749,14 +2361,43 @@ def main(argv: list[str] | None = None) -> int:
             "severity_summary": sev_summary,
         })
 
+    weighted_estimate = compute_weighted_global_estimate(sampling_buckets)
+    cascade_summary = summarize_cascade_audits(results, stage1_model=judge_model, stage2_model=active_verifier_model)
+    calibration_estimate = None
+    if calibration_data is not None:
+        calibration_estimate = calibrate_issue_rate(
+            raw_rate_pct=weighted_estimate["weighted_issue_rate_pct"],
+            calibration_data=calibration_data,
+            current_judge_model=meta["stage1_model"],
+            current_verifier_model=active_verifier_model,
+            current_taxonomy_version=meta["taxonomy_version"],
+            max_age_days=args.calibration_max_age_days,
+        )
+
     summary = {
         "total": len(results),
         "issues": len(issues),
         "issue_rate_pct": round(len(issues) / len(results) * 100, 1) if results else 0.0,
+        "weighted_issue_rate_pct": weighted_estimate["weighted_issue_rate_pct"],
+        "calibrated_issue_rate_pct": (
+            calibration_estimate["calibrated_rate_pct"]
+            if calibration_estimate and calibration_estimate.get("status") == "ok"
+            else None
+        ),
     }
 
     html_path.write_text(
-        render_html_report(results, taxonomy, meta, window_overview=window_overview, sampling_buckets=sampling_buckets, profile=profile),
+        render_html_report(
+            results,
+            taxonomy,
+            meta,
+            window_overview=window_overview,
+            sampling_buckets=sampling_buckets,
+            profile=profile,
+            weighted_estimate=weighted_estimate,
+            calibration_estimate=calibration_estimate,
+            cascade_summary=cascade_summary,
+        ),
         encoding="utf-8",
     )
     json_path.write_text(
@@ -1765,6 +2406,9 @@ def main(argv: list[str] | None = None) -> int:
                 "meta": meta,
                 "window_overview": window_overview,
                 "sampling_buckets": sampling_buckets,
+                "weighted_estimate": weighted_estimate,
+                "calibration_estimate": calibration_estimate,
+                "cascade_summary": cascade_summary,
                 "summary": summary,
                 "clusters": clusters,
                 "results": results,
@@ -1775,6 +2419,12 @@ def main(argv: list[str] | None = None) -> int:
         encoding="utf-8",
     )
 
+    if args.export_golden_drafts:
+        draft_pack = build_golden_draft_pack(results, digests_by_id, max_cases=args.golden_drafts_limit)
+        args.export_golden_drafts.parent.mkdir(parents=True, exist_ok=True)
+        args.export_golden_drafts.write_text(json.dumps(draft_pack, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"  Golden drafts exported: {args.export_golden_drafts} ({draft_pack['stats']})")
+
     cats = Counter(r["primary_category"] for r in issues)
     print(f"\n[4/4] Reports generated ({SCRIPT_VERSION}):")
     print(f"  HTML: {html_path}")
@@ -1782,8 +2432,19 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"  Full-window overview: real={window_overview['real_user_total']} "
         f"(explicit={window_overview['real_user_explicit_issues']}/{window_overview['real_user_explicit_rate_pct']}%) | "
-        f"synthetic={window_overview['synthetic_total']} (explicit={window_overview['synthetic_explicit_issues']})"
+        f"weighted_issue_rate={weighted_estimate['weighted_issue_rate_pct']}% (coverage={weighted_estimate['coverage_pct']}%)"
     )
+    if calibration_estimate and calibration_estimate.get("status") == "ok":
+        print(
+            f"  Calibrated true rate: {calibration_estimate['calibrated_rate_pct']}% "
+            f"(raw={calibration_estimate['raw_rate_pct']}%, stale={calibration_estimate['is_stale']})"
+        )
+    if cascade_summary:
+        print(
+            f"  Cascade funnel: escalated={cascade_summary['escalated']}/{cascade_summary['stage1_total']} | "
+            f"overturned_fp={cascade_summary['overturned_fp']} | caught_gray_fn={cascade_summary['caught_gray_fn']} | "
+            f"disagreements={cascade_summary['disagreements']}"
+        )
     print(
         "  Buckets: "
         + " | ".join(
@@ -1797,7 +2458,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def run_demo_mode(args: argparse.Namespace) -> int:
-    """Zero-key, zero-network offline demo exercising the real 4-layer RCA funnel on synthetic traces."""
+    """Zero-key, zero-network offline demo exercising the real V2.0 RCA funnel on synthetic traces."""
     demo_path = args.demo_file
     if not demo_path.exists():
         print(f"ERROR: Demo fixture not found: {demo_path}", file=sys.stderr)
@@ -1809,9 +2470,17 @@ def run_demo_mode(args: argparse.Namespace) -> int:
     with args.taxonomy.open("r", encoding="utf-8") as f:
         taxonomy = json.load(f)
 
+    calibration_data = None
+    if args.calibration_file:
+        if not args.calibration_file.exists():
+            print(f"ERROR: Calibration file not found: {args.calibration_file}", file=sys.stderr)
+            return 1
+        calibration_data = json.loads(args.calibration_file.read_text(encoding="utf-8"))
+
     all_roots = list(demo_data.get("roots") or [])
     subtrees: dict[str, list[dict[str, Any]]] = demo_data.get("subtrees") or {}
     demo_verdicts: dict[str, dict[str, Any]] = demo_data.get("demo_judge_verdicts") or {}
+    demo_verifier_verdicts: dict[str, dict[str, Any]] = demo_data.get("demo_verifier_verdicts") or {}
     demo_limit = args.limit if args.limit != 40 else 24
 
     t0 = time.time()
@@ -1822,6 +2491,7 @@ def run_demo_mode(args: argparse.Namespace) -> int:
         latency_threshold=args.latency_threshold,
         include_synthetic=args.include_synthetic,
         profile=profile,
+        baseline_reserve_ratio=args.baseline_reserve_ratio,
     )
     print(
         f"      Scanned {window_overview['total_roots']} roots (real={window_overview['real_user_total']}, "
@@ -1835,13 +2505,70 @@ def run_demo_mode(args: argparse.Namespace) -> int:
         obs = [r] + list(subtrees.get(tid) or [])
         digests.append(build_trace_digest(r, obs, profile=profile))
     digests.sort(key=lambda d: d.get("start_time") or "", reverse=True)
+    digests_by_id = {d["trace_id"]: d for d in digests}
 
     print("[3/4] [DEMO] Running real Layer 1 deterministic rules + bundled Layer 2 semantic verdicts...")
     results: list[dict[str, Any]] = []
     for d in digests:
         l1 = run_layer1_rules(d, latency_threshold=args.latency_threshold, profile=profile)
-        l2 = None if args.skip_judge else demo_verdicts.get(d["trace_id"])
-        results.append(merge_attribution(d, l1, l2))
+        l2 = None
+        audit = None
+        if not args.skip_judge:
+            s1_v = demo_verdicts.get(d["trace_id"])
+            if s1_v is not None and demo_verifier_verdicts:
+                s2_v = demo_verifier_verdicts.get(d["trace_id"])
+                s1_iss = bool(s1_v.get("has_issue"))
+                s1_cat = s1_v.get("primary_category") or ("OK" if not s1_iss else "UNKNOWN_NEW_FAILURE")
+                if s2_v is not None:
+                    s2_iss = bool(s2_v.get("has_issue"))
+                    s2_cat = s2_v.get("primary_category") or ("OK" if not s2_iss else "UNKNOWN_NEW_FAILURE")
+                    outcome = (
+                        "stage2_confirmed" if (s1_iss and s2_iss) else
+                        "stage2_overturned_fp" if (s1_iss and not s2_iss) else
+                        "stage2_caught_gray_fn" if (not s1_iss and s2_iss) else "stage2_confirmed_ok"
+                    )
+                    audit = {
+                        "mode": "two_stage",
+                        "stage1_model": "gpt-4o-mini (demo)",
+                        "stage2_model": "claude-sonnet-4-5 (demo)",
+                        "stage1_family": "openai",
+                        "stage2_family": "anthropic",
+                        "same_family_warning": False,
+                        "stage1_has_issue": s1_iss,
+                        "stage1_primary": s1_cat,
+                        "stage1_confidence": s1_v.get("confidence", 0.85),
+                        "escalated": True,
+                        "escalation_reason": "stage1_flagged_issue" if s1_iss else "gray_zone_confidence",
+                        "stage2_has_issue": s2_iss,
+                        "stage2_primary": s2_cat,
+                        "stage2_confidence": s2_v.get("confidence", 0.95),
+                        "disagreement": (s1_iss != s2_iss) or (s1_iss and s2_iss and s1_cat != s2_cat),
+                        "outcome": outcome,
+                    }
+                    l2 = s2_v
+                else:
+                    audit = {
+                        "mode": "two_stage",
+                        "stage1_model": "gpt-4o-mini (demo)",
+                        "stage2_model": "claude-sonnet-4-5 (demo)",
+                        "stage1_family": "openai",
+                        "stage2_family": "anthropic",
+                        "same_family_warning": False,
+                        "stage1_has_issue": s1_iss,
+                        "stage1_primary": s1_cat,
+                        "stage1_confidence": s1_v.get("confidence", 0.92),
+                        "escalated": False,
+                        "escalation_reason": "",
+                        "stage2_has_issue": None,
+                        "stage2_primary": "",
+                        "stage2_confidence": None,
+                        "disagreement": False,
+                        "outcome": "stage1_pass",
+                    }
+                    l2 = s1_v
+            else:
+                l2 = s1_v
+        results.append(merge_attribution(d, l1, l2, cascade_audit=audit))
 
     today_str = datetime.now().strftime("%Y-%m-%d")
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -1851,13 +2578,15 @@ def run_demo_mode(args: argparse.Namespace) -> int:
 
     meta = {
         "script_version": SCRIPT_VERSION,
-        "sampling_strategy": "stratified_high_value_v1",
+        "sampling_strategy": "stratified_high_value_v2_reserved_baseline",
         "report_title": "agent-trace-rca · 离线全链路演示报告（Synthetic Demo）",
         "report_date": today_str,
         "env": demo_data.get("env") or "production-demo",
         "hours": int(demo_data.get("hours") or 24),
         "since_iso": "demo-24h-window",
         "judge_model": "SKIP" if args.skip_judge else "demo-judge-replay (0-cost)",
+        "stage1_model": "SKIP" if args.skip_judge else "gpt-4o-mini (demo)",
+        "verifier_model": "claude-sonnet-4-5 (demo)" if (demo_verifier_verdicts and not args.skip_judge) else "",
         "reasoning_effort": "low",
         "taxonomy_version": taxonomy.get("version", "v1.5"),
         "trace_ui_url_template": "",
@@ -1884,14 +2613,43 @@ def run_demo_mode(args: argparse.Namespace) -> int:
             "severity_summary": sev_summary,
         })
 
+    weighted_estimate = compute_weighted_global_estimate(sampling_buckets)
+    cascade_summary = summarize_cascade_audits(results)
+    calibration_estimate = None
+    if calibration_data is not None:
+        calibration_estimate = calibrate_issue_rate(
+            raw_rate_pct=weighted_estimate["weighted_issue_rate_pct"],
+            calibration_data=calibration_data,
+            current_judge_model=meta["stage1_model"],
+            current_verifier_model=meta["verifier_model"],
+            current_taxonomy_version=meta["taxonomy_version"],
+            max_age_days=args.calibration_max_age_days,
+        )
+
     summary = {
         "total": len(results),
         "issues": len(issues),
         "issue_rate_pct": round(len(issues) / len(results) * 100, 1) if results else 0.0,
+        "weighted_issue_rate_pct": weighted_estimate["weighted_issue_rate_pct"],
+        "calibrated_issue_rate_pct": (
+            calibration_estimate["calibrated_rate_pct"]
+            if calibration_estimate and calibration_estimate.get("status") == "ok"
+            else None
+        ),
     }
 
     html_path.write_text(
-        render_html_report(results, taxonomy, meta, window_overview=window_overview, sampling_buckets=sampling_buckets, profile=profile),
+        render_html_report(
+            results,
+            taxonomy,
+            meta,
+            window_overview=window_overview,
+            sampling_buckets=sampling_buckets,
+            profile=profile,
+            weighted_estimate=weighted_estimate,
+            calibration_estimate=calibration_estimate,
+            cascade_summary=cascade_summary,
+        ),
         encoding="utf-8",
     )
     json_path.write_text(
@@ -1900,6 +2658,9 @@ def run_demo_mode(args: argparse.Namespace) -> int:
                 "meta": meta,
                 "window_overview": window_overview,
                 "sampling_buckets": sampling_buckets,
+                "weighted_estimate": weighted_estimate,
+                "calibration_estimate": calibration_estimate,
+                "cascade_summary": cascade_summary,
                 "summary": summary,
                 "clusters": clusters,
                 "results": results,
@@ -1910,6 +2671,12 @@ def run_demo_mode(args: argparse.Namespace) -> int:
         encoding="utf-8",
     )
 
+    if args.export_golden_drafts:
+        draft_pack = build_golden_draft_pack(results, digests_by_id, max_cases=args.golden_drafts_limit)
+        args.export_golden_drafts.parent.mkdir(parents=True, exist_ok=True)
+        args.export_golden_drafts.write_text(json.dumps(draft_pack, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"  [DEMO] Golden drafts exported: {args.export_golden_drafts} ({draft_pack['stats']})")
+
     cats = Counter(r["primary_category"] for r in issues)
     print(f"\n[4/4] [DEMO] Reports generated in {time.time()-t0:.2f}s ({SCRIPT_VERSION}):")
     print(f"  HTML: {html_path}")
@@ -1917,7 +2684,7 @@ def run_demo_mode(args: argparse.Namespace) -> int:
     print(
         f"  Full-window overview: real={window_overview['real_user_total']} "
         f"(explicit={window_overview['real_user_explicit_issues']}/{window_overview['real_user_explicit_rate_pct']}%) | "
-        f"synthetic={window_overview['synthetic_total']} (explicit={window_overview['synthetic_explicit_issues']})"
+        f"weighted_issue_rate={weighted_estimate['weighted_issue_rate_pct']}% (coverage={weighted_estimate['coverage_pct']}%)"
     )
     print(
         "  Buckets: "
