@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import base64
 import html
+import inspect
 import json
 import os
 import re
@@ -40,7 +41,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-SCRIPT_VERSION = "V2.0.0"
+SCRIPT_VERSION = "V2.1.0"
 DEFAULT_TAXONOMY_PATH = Path(__file__).resolve().parent / "taxonomy.example.json"
 DEFAULT_DEMO_PATH = Path(__file__).resolve().parent / "demo_traces.example.json"
 DEFAULT_PROFILE_EXAMPLE_PATH = Path(__file__).resolve().parent / "profile.example.json"
@@ -51,6 +52,19 @@ DEFAULT_JUDGE_MODEL = "gpt-4o-mini"
 DEFAULT_BASELINE_RESERVE_RATIO = 0.2
 DEFAULT_CASCADE_GRAY_ZONE = 0.75
 DEFAULT_CALIBRATION_MAX_AGE_DAYS = 30
+DEFAULT_MIN_CLUSTER_SIZE = 2
+SYMPTOM_CATEGORIES = frozenset({"HIGH_LATENCY_BOTTLENECK", "CLIENT_CANCEL_OR_TIMEOUT"})
+WRAPPER_SPAN_TYPES = frozenset({"AGENT", "CHAIN", "WORKFLOW", "GRAPH"})
+DEFAULT_REMEDIATION_TARGETS = frozenset({
+    "system_prompt",
+    "skill_prompt",
+    "tool_schema",
+    "retrieval_or_memory",
+    "backend_code",
+    "client_ux",
+    "none",
+})
+VALID_SEVERITIES = frozenset({"P0", "P1", "P2"})
 
 DEFAULT_SYNTHETIC_EXACT = {"prodcheck", "healthcheck", "smoke", "smoketest", "eval", "canary", "qa"}
 DEFAULT_SYNTHETIC_PREFIXES = ("prodcheck", "healthcheck", "smoke_", "smoke-", "eval_", "eval-", "test_", "test-", "qa_")
@@ -360,6 +374,9 @@ class OpenAIJudge:
             "layer1_code_findings": code_findings,
         }
 
+        return self._chat_json(system_prompt, user_payload, max_completion_tokens=2000)
+
+    def _chat_json(self, system_prompt: str, user_payload: Any, max_completion_tokens: int = 2000) -> dict[str, Any]:
         req_payload: dict[str, Any] = {
             "model": self.model,
             "response_format": {"type": "json_object"},
@@ -367,7 +384,7 @@ class OpenAIJudge:
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
             ],
-            "max_completion_tokens": 2000,
+            "max_completion_tokens": max_completion_tokens,
         }
         if any(k in self.model.lower() for k in ("o1", "o3", "o4", "gpt-5", "gpt-6")):
             if self.reasoning_effort:
@@ -390,6 +407,58 @@ class OpenAIJudge:
             content = re.sub(r"^```(?:json)?\s*", "", content)
             content = re.sub(r"\s*```$", "", content)
         return json.loads(content)
+
+    def cluster_issue_items(
+        self,
+        items: list[dict[str, Any]],
+        cat_map: dict[str, str],
+        allowed_targets: set[str] | frozenset[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """
+        Single-call lightweight Axial Coding reducer (Docent Reduce-style):
+        Groups residual root-cause issue summaries by shared actionable fix rather than raw logs.
+        """
+        compact_items = [
+            {
+                "item_id": it["item_id"],
+                "category": it["category"],
+                "category_name": cat_map.get(it["category"], it["category"]),
+                "severity": it["severity"],
+                "span_name": truncate_text(redact_sensitive_text(str(it["span_name"])), 120),
+                "remediation_target": it["remediation_target"],
+                "causal_chain": truncate_text(redact_sensitive_text(str(it["causal_chain"])), 240),
+            }
+            for it in items
+        ]
+        target_choices = sorted(
+            (set(allowed_targets) if allowed_targets is not None else set(DEFAULT_REMEDIATION_TARGETS)) - {"none"}
+        )
+        targets_schema = " | ".join(f'"{t}"' for t in target_choices) or '"system_prompt"'
+        system_prompt = (
+            "你是资深 AI Agent 错误分析与轴向归簇（Axial Coding）专家。\n"
+            "输入是一批尚未命中预设规则的线上故障诊断条目（每条有唯一 item_id 和一句话因果链）。\n"
+            "请按【能否通过同一处代码/提示词/技能/工具改动一起修复】的原则，将语义同根的条目归并为具体、可落地的病灶簇。\n"
+            "严格遵守：\n"
+            "1. 只有真正属于同一具体病灶的条目才能合并；彼此无关的独立个案不要强行硬凑，各自保留为单条分组即可。\n"
+            "2. 每个输入 item_id 必须且只能出现在一个分组的 item_ids 列表中，严禁编造不存在的 item_id。\n"
+            "3. 分组标题（title）用简短清晰的大白话直指具体病根（10–24字），不要只复读泛泛的大类名。\n"
+            "4. 必须只输出合法 JSON：\n"
+            "{\n"
+            '  "clusters": [\n'
+            "    {\n"
+            '      "title": "<具体病灶大白话标题>",\n'
+            '      "desc": "<一句话说清共性病根与统一修法>",\n'
+            f'      "remediation_target": {targets_schema},\n'
+            '      "item_ids": ["I0", "I3"]\n'
+            "    }\n"
+            "  ]\n"
+            "}"
+        )
+        data = self._chat_json(system_prompt, {"items": compact_items}, max_completion_tokens=1600)
+        raw_clusters = data.get("clusters") if isinstance(data, dict) else None
+        if not isinstance(raw_clusters, list):
+            raise ValueError("Axial reducer response missing 'clusters' list")
+        return [c for c in raw_clusters if isinstance(c, dict)]
 
 
 def detect_model_family(model_name: str) -> str:
@@ -510,6 +579,14 @@ class CascadeJudge:
         else:
             audit["outcome"] = "stage2_confirmed_ok"
         return s2, audit
+
+    def cluster_issue_items(
+        self,
+        items: list[dict[str, Any]],
+        cat_map: dict[str, str],
+        allowed_targets: set[str] | frozenset[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        return _invoke_axial_reducer(self.stage1_judge, items, cat_map, allowed_targets=allowed_targets)
 
     def judge_trace(
         self,
@@ -1161,6 +1238,9 @@ def build_golden_draft_pack(
             sp_id = str(sp_copy.get("id") or "")
             if sp_id in span_id_map:
                 sp_copy["id"] = span_id_map[sp_id]
+            sp_pid = str(sp_copy.get("parent_id") or "")
+            if sp_pid in span_id_map:
+                sp_copy["parent_id"] = span_id_map[sp_pid]
             clean_spans.append(_redact_obj(sp_copy, literal_replacements=literal_reps))
 
         clean_digest = _redact_obj(
@@ -1254,6 +1334,8 @@ def build_trace_digest(root: dict[str, Any], obs_list: list[dict[str, Any]], pro
             "level": o.get("level"),
             "latency_s": round(o.get("latency") or 0.0, 2),
         }
+        if o.get("parentObservationId"):
+            item["parent_id"] = o.get("parentObservationId")
         if o.get("statusMessage"):
             item["status_message"] = truncate_text(o.get("statusMessage"), 300)
         if otype == "TOOL" or oname.startswith("execute_tool"):
@@ -1426,21 +1508,135 @@ def run_layer1_rules(
             findings.append(rf)
 
     if outcome == "ok" and digest["latency_s"] >= latency_threshold:
-        slowest = max(
-            [s for s in digest.get("spans", []) if s["id"] != digest["root_id"]] or [digest],
-            key=lambda x: x.get("latency_s", 0),
-        )
+        slowest = _pick_critical_path_bottleneck(digest)
         findings.append({
             "category": cat_latency,
             "severity": "P2",
             "first_failure_span_id": slowest.get("id") or digest["root_id"],
             "first_failure_span_name": slowest.get("name") or "root",
-            "causal_chain": f"端到端耗时 {digest['latency_s']}s（超过 {latency_threshold}s 阈值），最慢节点为 {slowest.get('name')}（{slowest.get('latency_s')}s）。",
+            "causal_chain": f"端到端耗时 {digest['latency_s']}s（超过 {latency_threshold}s 阈值），关键路径瓶颈节点为 {slowest.get('name')}（{slowest.get('latency_s')}s）。",
             "remediation_target": "backend_code",
             "actionable_fix": f"优化 {slowest.get('name')} 的耗时或减少串行调用轮次。",
         })
 
     return findings
+
+
+def _pick_critical_path_bottleneck(digest: dict[str, Any]) -> dict[str, Any]:
+    """
+    Locate the true latency bottleneck via critical-path drill-down + self-time comparison:
+      1. Tree mode (when parent_id links exist among non-root spans): start from the slowest top-level
+         non-root span and drill down along the slowest direct child ONLY while that child accounts for
+         more time than the parent's own self-time. Self-time handles both sequential children
+         (latency - sum(children)) and parallel children (latency - max(children) when sum > latency).
+         Thus a slow TOOL (10s) with a tiny child EVENT (0s) or http subcall (0.1s) keeps self_time ~9.9s
+         and correctly stops at the TOOL instead of misattributing to a sibling GENERATION (2s).
+      2. Flat fallback (when no parent_id hierarchy is present): skip explicit orchestration wrappers
+         (AGENT/CHAIN/WORKFLOW/GRAPH) while preserving SPAN so legacy Langfuse SPAN tools compete fairly.
+    """
+    root_id = str(digest.get("root_id") or "")
+    non_root = [s for s in (digest.get("spans") or []) if str(s.get("id") or "") != root_id]
+    if not non_root:
+        return {"id": root_id, "name": digest.get("root_name") or "root", "latency_s": digest.get("latency_s", 0)}
+
+    by_id: dict[str, dict[str, Any]] = {}
+    children_map: dict[str, list[dict[str, Any]]] = {}
+    for s in non_root:
+        sid = str(s.get("id") or "")
+        if sid:
+            by_id[sid] = s
+        pid = str(s.get("parent_id") or "")
+        if pid:
+            children_map.setdefault(pid, []).append(s)
+
+    non_root_parents = {pid for pid in children_map if pid in by_id}
+    if non_root_parents:
+        top_level = [s for s in non_root if str(s.get("parent_id") or "") not in by_id] or non_root
+        cur = max(top_level, key=lambda x: float(x.get("latency_s") or 0.0))
+        visited: set[str] = set()
+        while True:
+            cid = str(cur.get("id") or "")
+            if cid in visited:
+                break
+            visited.add(cid)
+            kids = children_map.get(cid) or []
+            if not kids:
+                break
+            cur_lat = float(cur.get("latency_s") or 0.0)
+            slowest_kid = max(kids, key=lambda x: float(x.get("latency_s") or 0.0))
+            kid_max = float(slowest_kid.get("latency_s") or 0.0)
+            kid_sum = sum(float(k.get("latency_s") or 0.0) for k in kids)
+            # Sequential children: subtract sum; parallel children (sum > parent): subtract max child
+            occupied = kid_sum if kid_sum <= cur_lat else kid_max
+            self_time = max(0.0, cur_lat - occupied)
+            if kid_max > self_time:
+                cur = slowest_kid
+            else:
+                break
+        return cur
+
+    non_wrappers = [
+        s for s in non_root
+        if str(s.get("type") or "").upper() not in WRAPPER_SPAN_TYPES
+    ]
+    candidates = non_wrappers or non_root
+    return max(candidates, key=lambda x: float(x.get("latency_s") or 0.0))
+
+
+def _as_clean_str(val: Any, default: str = "") -> str:
+    if isinstance(val, str):
+        return val.strip()
+    if val is None:
+        return default
+    if isinstance(val, list):
+        parts = [str(v).strip() for v in val if v is not None and str(v).strip()]
+        return "; ".join(parts) if parts else default
+    if isinstance(val, dict):
+        return json.dumps(val, ensure_ascii=False).strip()
+    return str(val).strip()
+
+
+def _normalize_severity(val: Any, default: str = "P1") -> str:
+    candidate = _as_clean_str(val).upper()
+    return candidate if candidate in VALID_SEVERITIES else default
+
+
+def _allowed_remediation_targets(taxonomy: dict[str, Any] | None = None) -> set[str]:
+    targets = set(DEFAULT_REMEDIATION_TARGETS)
+    if isinstance(taxonomy, dict):
+        for cat in taxonomy.get("categories") or []:
+            if isinstance(cat, dict) and isinstance(cat.get("remediation_target"), str):
+                t = cat["remediation_target"].strip().lower()
+                if t:
+                    targets.add(t)
+    return targets
+
+
+def _normalize_remediation_target(
+    val: Any,
+    default: str = "system_prompt",
+    allow_none: bool = True,
+    allowed_targets: set[str] | frozenset[str] | None = None,
+    preserve_custom: bool = False,
+) -> str:
+    candidate = ""
+    if isinstance(val, str):
+        candidate = val.strip().lower()
+    elif isinstance(val, list):
+        for item in val:
+            if isinstance(item, str) and item.strip():
+                candidate = item.strip().lower()
+                break
+    if not candidate:
+        return default
+    allowed = set(allowed_targets) if allowed_targets is not None else set(DEFAULT_REMEDIATION_TARGETS)
+    if not allow_none:
+        allowed.discard("none")
+    if candidate in allowed:
+        return candidate
+    if preserve_custom and (allow_none or candidate != "none"):
+        return candidate
+    return default
 
 
 def merge_attribution(
@@ -1470,10 +1666,15 @@ def merge_attribution(
         judge_reasoning = truncate_text(judge_result["reasoning"].strip(), 1200)
 
     if judge_result and judge_result.get("has_issue"):
-        cat = judge_result.get("primary_category") or "UNKNOWN_NEW_FAILURE"
-        j_chain = (judge_result.get("causal_chain") or "").strip()
-        j_target = (judge_result.get("remediation_target") or "system_prompt").strip().lower()
-        j_fix = (judge_result.get("actionable_fix") or "").strip()
+        cat = _as_clean_str(judge_result.get("primary_category")) or "UNKNOWN_NEW_FAILURE"
+        j_chain = _as_clean_str(judge_result.get("causal_chain"))
+        j_target = _normalize_remediation_target(
+            judge_result.get("remediation_target"),
+            default="system_prompt",
+            allow_none=True,
+            preserve_custom=True,
+        )
+        j_fix = _as_clean_str(judge_result.get("actionable_fix"))
         # Structured self-contradiction guard: judge marked has_issue=true yet gave remediation_target="none" and empty actionable_fix.
         is_self_contradictory = (j_target == "none" and not j_fix)
         has_l1_latency = any(f["category"] == "HIGH_LATENCY_BOTTLENECK" for f in code_findings)
@@ -1498,11 +1699,11 @@ def merge_attribution(
             all_issues.append({
                 "source": "AI 裁判",
                 "category": cat,
-                "severity": judge_result.get("severity") or "P1",
-                "first_failure_span_id": judge_result.get("first_failure_span_id") or digest["root_id"],
-                "first_failure_span_name": judge_result.get("first_failure_span_name") or "unknown",
+                "severity": _normalize_severity(judge_result.get("severity"), default="P1"),
+                "first_failure_span_id": _as_clean_str(judge_result.get("first_failure_span_id")) or digest["root_id"],
+                "first_failure_span_name": _as_clean_str(judge_result.get("first_failure_span_name")) or "unknown",
                 "causal_chain": j_chain,
-                "remediation_target": judge_result.get("remediation_target") or "system_prompt",
+                "remediation_target": j_target,
                 "actionable_fix": j_fix,
                 "confidence": judge_result.get("confidence"),
             })
@@ -1561,71 +1762,311 @@ def merge_attribution(
     return base
 
 
+def _issue_role(category: str) -> str:
+    return "symptom" if category in SYMPTOM_CATEGORIES else "root_cause"
+
+
+def _iter_trace_issue_entries(r: dict[str, Any]) -> list[dict[str, Any]]:
+    """Expand a trace result into all independent issue entries (multi-label, fallback to primary)."""
+    raw_issues = r.get("issues")
+    if isinstance(raw_issues, list) and raw_issues:
+        return [iss for iss in raw_issues if isinstance(iss, dict) and iss.get("category")]
+    if r.get("has_issue") and r.get("primary_category"):
+        return [{
+            "source": "归因",
+            "category": r["primary_category"],
+            "severity": r.get("severity") or "P2",
+            "first_failure_span_id": r.get("first_failure_span_id") or r.get("root_id") or "",
+            "first_failure_span_name": r.get("first_failure_span_name") or "root",
+            "causal_chain": r.get("causal_chain") or "",
+            "remediation_target": r.get("remediation_target") or "system_prompt",
+            "actionable_fix": r.get("actionable_fix") or "",
+        }]
+    return []
+
+
+def _match_deterministic_cluster_key(
+    iss: dict[str, Any],
+    tools: list[str],
+    cat_map: dict[str, str],
+    custom_rules: list[dict[str, Any]],
+) -> tuple[str, str, str, str]:
+    """Return (key, title, desc, clustering_method) where method is 'profile_rule' | 'symptom_rule' | 'taxonomy_fallback'."""
+    cat = str(iss.get("category") or "UNKNOWN_NEW_FAILURE")
+    chain = str(iss.get("causal_chain") or "")
+    for cr in custom_rules:
+        if cr.get("category") and cr["category"] != cat:
+            continue
+        kws = cr.get("chain_keywords") or []
+        if kws and not any(k in chain for k in kws):
+            continue
+        if cr.get("min_tool_name") and tools.count(cr["min_tool_name"]) < int(cr.get("min_tool_count", 1)):
+            continue
+        return (cr["key"], cr["title"], cr.get("desc") or chain[:120], "profile_rule")
+
+    if cat == "CLIENT_CANCEL_OR_TIMEOUT":
+        return ("CLIENT_CANCEL_TIMEOUT", "客户端取消或超时中断", "请求耗时偏长触发客户端取消或超时中断。", "symptom_rule")
+    if cat == "HIGH_LATENCY_BOTTLENECK":
+        span = str(iss.get("first_failure_span_name") or "root")
+        return (f"HIGH_LATENCY:{span}", f"高延迟瓶颈（{span}）", chain[:120], "symptom_rule")
+    span = str(iss.get("first_failure_span_name") or "other")
+    return (f"{cat}:{span}", f"{cat_map.get(cat, cat)}（{span}）", chain[:120], "taxonomy_fallback")
+
+
+def _build_cluster_records(grouped_entries: list[tuple[str, str, str, str, list[dict[str, Any]]]]) -> list[dict[str, Any]]:
+    sev_rank = {"P0": 0, "P1": 1, "P2": 2}
+    role_rank = {"root_cause": 0, "symptom": 1}
+    out: list[dict[str, Any]] = []
+    for key, title, desc, method, entries in grouped_entries:
+        if not entries:
+            continue
+        # Deduplicate same trace_id inside the same cluster so multi-hit on one trace does not inflate counts
+        dedup_entries: list[dict[str, Any]] = []
+        seen_tids: set[str] = set()
+        for e in entries:
+            tid = e["trace_id"]
+            if tid in seen_tids:
+                continue
+            seen_tids.add(tid)
+            dedup_entries.append(e)
+
+        severities = [e["severity"] for e in dedup_entries]
+        best_sev = min(severities, key=lambda s: sev_rank.get(s, 9))
+        cats = Counter(e["category"] for e in dedup_entries)
+        top_cat = cats.most_common(1)[0][0]
+        targets = Counter(e["remediation_target"] for e in dedup_entries if e.get("remediation_target"))
+        top_target = targets.most_common(1)[0][0] if targets else "system_prompt"
+        roles = {_issue_role(e["category"]) for e in dedup_entries}
+        cluster_role = "root_cause" if "root_cause" in roles else "symptom"
+
+        real_cnt = sum(1 for e in dedup_entries if e["traffic_type"] != "synthetic_check")
+        syn_cnt = len(dedup_entries) - real_cnt
+        real_users = {e["user_id"] or f"anon:{e['trace_id']}" for e in dedup_entries if e["traffic_type"] != "synthetic_check"}
+        all_users = {e["user_id"] or f"anon:{e['trace_id']}" for e in dedup_entries}
+
+        out.append({
+            "key": key,
+            "title": title,
+            "category": top_cat,
+            "categories": sorted(cats.keys()),
+            "issue_role": cluster_role,
+            "clustering_method": method,
+            "severity": best_sev,
+            "remediation_target": top_target,
+            "desc": desc,
+            "count": len(dedup_entries),
+            "unique_user_count": len(real_users) if real_cnt > 0 else len(all_users),
+            "real_unique_user_count": len(real_users),
+            "real_user_count": real_cnt,
+            "synthetic_count": syn_cnt,
+            "traces": [
+                {
+                    "trace_id": e["trace_id"],
+                    "root_id": e["root_id"],
+                    "user_id": e["user_id"],
+                    "traffic_type": e["traffic_type"],
+                }
+                for e in dedup_entries
+            ],
+        })
+
+    out.sort(
+        key=lambda x: (
+            sev_rank.get(x["severity"], 9),
+            role_rank.get(x["issue_role"], 9),
+            -x["real_unique_user_count"],
+            -x["real_user_count"],
+            -x["count"],
+            x["key"],
+        )
+    )
+    return out
+
+
+def _invoke_axial_reducer(
+    reducer: Any,
+    items: list[dict[str, Any]],
+    cat_map: dict[str, str],
+    allowed_targets: set[str] | frozenset[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Inspect signature before invoking so runtime TypeError inside the reducer never causes a duplicate paid LLM call."""
+    fn = reducer.cluster_issue_items
+    supports_allowed_targets = False
+    try:
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        supports_allowed_targets = (
+            "allowed_targets" in params
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        )
+    except (TypeError, ValueError):
+        supports_allowed_targets = False
+    if supports_allowed_targets:
+        return fn(items, cat_map, allowed_targets=allowed_targets)
+    return fn(items, cat_map)
+
+
+def build_cluster_analysis(
+    issues: list[dict[str, Any]],
+    cat_map: dict[str, str],
+    profile: dict[str, Any] | None = None,
+    axial_reducer: Any | None = None,
+    min_cluster_size: int = DEFAULT_MIN_CLUSTER_SIZE,
+    allowed_targets: set[str] | frozenset[str] | None = None,
+    axial_requested: bool = False,
+    axial_skip_reason: str = "",
+) -> dict[str, Any]:
+    """
+    Two-tier multi-label root cause clustering (inspired by Transluce Docent / Clio / Braintrust / Hamel Axial Coding):
+      1. Multi-label expansion: every independent issue on a trace enters its own cluster (latency never hides soft root causes).
+      2. Track A (Deterministic, 0 Token): profile custom rules + latency/cancel symptom rules.
+      3. Track B (Optional single-call Axial Coding Reduce): groups residual unclustered root-cause summaries by shared fix,
+         with strict item_id verification and graceful fallback to taxonomy+span grouping.
+      4. Partition into systemic clusters (count >= min_cluster_size or P0) vs isolated outliers (single-off P1/P2),
+         ranked by severity -> root_cause before symptom -> unique real users -> count.
+    """
+    if not isinstance(min_cluster_size, int) or isinstance(min_cluster_size, bool) or min_cluster_size < 1:
+        raise ValueError(f"min_cluster_size must be a positive integer, got {min_cluster_size!r}")
+
+    custom_rules = (profile or {}).get("cluster_rules") or []
+    det_groups: dict[str, tuple[str, str, str, list[dict[str, Any]]]] = {}
+    residual_items: list[dict[str, Any]] = []
+    total_entries = 0
+
+    for r in issues:
+        tools = [t["name"] for t in (r.get("tools") or []) if isinstance(t, dict) and t.get("name")]
+        for iss in _iter_trace_issue_entries(r):
+            total_entries += 1
+            key, title, desc, method = _match_deterministic_cluster_key(iss, tools, cat_map, custom_rules)
+            entry = {
+                "trace_id": r["trace_id"],
+                "root_id": r.get("root_id", ""),
+                "user_id": str(r.get("user_id") or ""),
+                "traffic_type": r.get("traffic_type", "real_user"),
+                "category": str(iss.get("category") or "UNKNOWN_NEW_FAILURE"),
+                "severity": str(iss.get("severity") or r.get("severity") or "P2"),
+                "span_name": str(iss.get("first_failure_span_name") or "other"),
+                "causal_chain": str(iss.get("causal_chain") or ""),
+                "remediation_target": str(iss.get("remediation_target") or r.get("remediation_target") or "system_prompt"),
+                "fallback_key": key,
+                "fallback_title": title,
+                "fallback_desc": desc,
+            }
+            if method == "taxonomy_fallback":
+                entry["item_id"] = f"I{len(residual_items)}"
+                residual_items.append(entry)
+            else:
+                if key not in det_groups:
+                    det_groups[key] = (title, desc, method, [])
+                det_groups[key][3].append(entry)
+
+    supports_axial = axial_reducer is not None and callable(getattr(axial_reducer, "cluster_issue_items", None))
+    skip_err = ""
+    if axial_reducer is not None and not supports_axial:
+        skip_err = "axial_reducer does not implement cluster_issue_items"
+    elif axial_requested and not supports_axial:
+        skip_err = axial_skip_reason or "axial clustering requested without an available LLM judge"
+
+    axial_audit: dict[str, Any] = {
+        "enabled": supports_axial,
+        "requested": bool(axial_requested or axial_reducer is not None),
+        "status": "skipped",
+        "input_items": len(residual_items),
+        "merged_clusters": 0,
+        "error": skip_err,
+    }
+    axial_groups: list[tuple[str, str, str, str, list[dict[str, Any]]]] = []
+    claimed_ids: set[str] = set()
+    valid_override_targets = set(allowed_targets) if allowed_targets is not None else set(DEFAULT_REMEDIATION_TARGETS)
+    for it in residual_items:
+        t = str(it.get("remediation_target") or "").strip().lower()
+        if t and t != "none":
+            valid_override_targets.add(t)
+
+    if supports_axial and len(residual_items) >= 2:
+        by_id = {it["item_id"]: it for it in residual_items}
+        try:
+            raw_clusters = _invoke_axial_reducer(
+                axial_reducer, residual_items, cat_map, allowed_targets=valid_override_targets
+            )
+            staged_groups: list[tuple[str, str, str, str, list[dict[str, Any]]]] = []
+            staged_claimed: set[str] = set()
+            for idx, rc in enumerate(raw_clusters):
+                if not isinstance(rc, dict):
+                    continue
+                raw_ids = rc.get("item_ids")
+                if not isinstance(raw_ids, list):
+                    continue
+                override_target = _normalize_remediation_target(
+                    rc.get("remediation_target"),
+                    default="",
+                    allow_none=False,
+                    allowed_targets=valid_override_targets,
+                )
+                valid_entries: list[dict[str, Any]] = []
+                for iid in raw_ids:
+                    if isinstance(iid, str) and iid in by_id and iid not in staged_claimed:
+                        staged_claimed.add(iid)
+                        copied = dict(by_id[iid])
+                        if override_target:
+                            copied["remediation_target"] = override_target
+                        valid_entries.append(copied)
+                if not valid_entries:
+                    continue
+                title = _as_clean_str(rc.get("title")) or valid_entries[0]["fallback_title"]
+                desc = _as_clean_str(rc.get("desc")) or valid_entries[0]["causal_chain"][:120]
+                staged_groups.append((f"AXIAL:{idx + 1}", title, desc, "axial_llm", valid_entries))
+            axial_groups = staged_groups
+            claimed_ids = staged_claimed
+            axial_audit["status"] = "ok"
+            axial_audit["merged_clusters"] = sum(
+                1 for g in axial_groups if len({e["trace_id"] for e in g[4]}) >= min_cluster_size
+            )
+        except Exception as exc:
+            axial_audit["status"] = "fallback"
+            axial_audit["error"] = truncate_text(str(exc), 200)
+            axial_groups = []
+            claimed_ids = set()
+
+    # Any residual item not claimed by axial reducer falls back deterministically to taxonomy+span
+    for it in residual_items:
+        if it["item_id"] in claimed_ids:
+            continue
+        k = it["fallback_key"]
+        if k not in det_groups:
+            det_groups[k] = (it["fallback_title"], it["fallback_desc"], "taxonomy_fallback", [])
+        det_groups[k][3].append(it)
+
+    all_grouped: list[tuple[str, str, str, str, list[dict[str, Any]]]] = [
+        (k, v[0], v[1], v[2], v[3]) for k, v in det_groups.items()
+    ] + axial_groups
+
+    all_records = _build_cluster_records(all_grouped)
+    systemic = [c for c in all_records if c["count"] >= min_cluster_size or c["severity"] == "P0"]
+    outliers = [c for c in all_records if c["count"] < min_cluster_size and c["severity"] != "P0"]
+
+    return {
+        "clusters": systemic,
+        "outliers": outliers,
+        "axial_reduce": axial_audit,
+        "stats": {
+            "total_issue_traces": len(issues),
+            "total_issue_entries": total_entries,
+            "min_cluster_size": min_cluster_size,
+            "cluster_count": len(systemic),
+            "outlier_count": len(outliers),
+        },
+    }
+
+
 def build_root_cause_clusters(
     issues: list[dict[str, Any]],
     cat_map: dict[str, str],
     profile: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Aggregate repeated failure modes into root-cause clusters (profile rules + generic fallback)."""
-    custom_rules = (profile or {}).get("cluster_rules") or []
-    clusters: dict[str, dict[str, Any]] = {}
-    for r in issues:
-        cat = r["primary_category"]
-        chain = r.get("causal_chain") or ""
-        tools = [t["name"] for t in r.get("tools", [])]
-        matched = None
-        for cr in custom_rules:
-            if cr.get("category") and cr["category"] != cat:
-                continue
-            kws = cr.get("chain_keywords") or []
-            if kws and not any(k in chain for k in kws):
-                continue
-            if cr.get("min_tool_name") and tools.count(cr["min_tool_name"]) < int(cr.get("min_tool_count", 1)):
-                continue
-            matched = (cr["key"], cr["title"], cr.get("desc") or chain[:120])
-            break
-        if matched:
-            key, title, desc = matched
-        elif cat == "CLIENT_CANCEL_OR_TIMEOUT":
-            key, title, desc = "CLIENT_CANCEL_TIMEOUT", "客户端取消或超时中断", "请求耗时偏长触发客户端取消或超时中断。"
-        elif cat == "HIGH_LATENCY_BOTTLENECK":
-            span = r.get("first_failure_span_name") or "root"
-            key, title, desc = f"HIGH_LATENCY:{span}", f"高延迟瓶颈（{span}）", chain[:120]
-        else:
-            span = r.get("first_failure_span_name") or "other"
-            key, title, desc = f"{cat}:{span}", f"{cat_map.get(cat, cat)}（{span}）", chain[:120]
-
-        if key not in clusters:
-            clusters[key] = {
-                "key": key,
-                "title": title,
-                "category": cat,
-                "severity": r["severity"],
-                "remediation_target": r["remediation_target"],
-                "desc": desc,
-                "count": 0,
-                "real_user_count": 0,
-                "synthetic_count": 0,
-                "traces": [],
-            }
-        c = clusters[key]
-        c["count"] += 1
-        if r.get("traffic_type") == "synthetic_check":
-            c["synthetic_count"] += 1
-        else:
-            c["real_user_count"] += 1
-        if {"P0": 0, "P1": 1, "P2": 2}.get(r["severity"], 9) < {"P0": 0, "P1": 1, "P2": 2}.get(c["severity"], 9):
-            c["severity"] = r["severity"]
-        c["traces"].append({
-            "trace_id": r["trace_id"],
-            "root_id": r["root_id"],
-            "user_id": r["user_id"],
-            "traffic_type": r.get("traffic_type", "real_user"),
-        })
-
-    out = list(clusters.values())
-    out.sort(key=lambda x: ({"P0": 0, "P1": 1, "P2": 2}.get(x["severity"], 9), -x["real_user_count"], -x["count"]))
-    return out
+    """Multi-label cluster list wrapper (note: expands all issues per trace, so total cluster counts may exceed trace count)."""
+    pack = build_cluster_analysis(issues, cat_map, profile=profile, axial_reducer=None, min_cluster_size=1)
+    return pack["clusters"]
 
 
 def build_ui_link(template: str, r: dict[str, Any], env_name: str) -> str:
@@ -1651,6 +2092,7 @@ def render_html_report(
     weighted_estimate: dict[str, Any] | None = None,
     calibration_estimate: dict[str, Any] | None = None,
     cascade_summary: dict[str, Any] | None = None,
+    cluster_analysis: dict[str, Any] | None = None,
 ) -> str:
     cat_map = {c["id"]: c["name"] for c in taxonomy["categories"]}
     total = len(results)
@@ -1665,7 +2107,11 @@ def render_html_report(
 
     cat_counter = Counter(r["primary_category"] for r in issues)
     target_counter = Counter(r["remediation_target"] for r in issues)
-    clusters = build_root_cause_clusters(issues, cat_map, profile)
+    ca = cluster_analysis or build_cluster_analysis(issues, cat_map, profile=profile)
+    clusters = ca["clusters"]
+    outliers = ca.get("outliers") or []
+    axial_info = ca.get("axial_reduce") or {}
+    cluster_stats = ca.get("stats") or {}
     wo = window_overview or {}
     buckets = sampling_buckets or []
     we = weighted_estimate or (compute_weighted_global_estimate(buckets) if buckets else None)
@@ -1677,7 +2123,6 @@ def render_html_report(
         "skill_prompt": "Skill 触发与指令",
         "tool_schema": "Tool Schema 与参数说明",
         "retrieval_or_memory": "检索 / 记忆模块",
-        "retrieval_or_lum": "检索 / 记忆模块",
         "backend_code": "后端代码 / 门控 / 耗时",
         "client_ux": "客户端交互 / 首字延迟",
         "none": "无需修复",
@@ -1748,8 +2193,7 @@ def render_html_report(
             + "</div>"
         )
 
-    cluster_rows = []
-    for cl in clusters:
+    def _render_cluster_row(cl: dict[str, Any]) -> str:
         t_lbl = target_labels.get(cl["remediation_target"], cl["remediation_target"])
         sample_links = " · ".join(
             f"<a href='{html.escape(build_ui_link(trace_tpl, tr, meta['env']) or '#')}' target='_blank'><code>{html.escape(tr['trace_id'][:8])}</code></a>"
@@ -1757,16 +2201,37 @@ def render_html_report(
         )
         if len(cl["traces"]) > 6:
             sample_links += f" 等 {len(cl['traces'])} 条"
-        scope_text = f"真实用户 <strong>{cl['real_user_count']}</strong>" + (f" / 测试 {cl['synthetic_count']}" if cl["synthetic_count"] else "")
-        cluster_rows.append(
+        role_badge = (
+            "<span class='badge b-t1'>病根</span>"
+            if cl.get("issue_role") == "root_cause"
+            else "<span class='badge b-t2'>症状</span>"
+        )
+        method_lbl = {
+            "profile_rule": "规则簇",
+            "axial_llm": "语义归簇",
+            "symptom_rule": "症状簇",
+            "taxonomy_fallback": "兜底簇",
+        }.get(cl.get("clustering_method", ""), "")
+        method_badge = f"<span class='badge b-env'>{html.escape(method_lbl)}</span>" if method_lbl else ""
+        u_cnt = cl.get("unique_user_count", 0)
+        scope_text = (
+            f"<strong>{u_cnt} 人</strong>（真实 {cl['real_user_count']} 条"
+            + (f" / 测试 {cl['synthetic_count']}" if cl["synthetic_count"] else "")
+            + "）"
+        )
+        return (
             f"<tr>"
-            f"<td>{sev_badge(cl['severity'])} <strong>{html.escape(cl['title'])}</strong><div class='muted' style='font-size:12px;margin-top:2px;'>{html.escape(cl['desc'])}</div></td>"
+            f"<td>{sev_badge(cl['severity'])} {role_badge} {method_badge} <strong>{html.escape(cl['title'])}</strong>"
+            f"<div class='muted' style='font-size:12px;margin-top:2px;'>{html.escape(cl['desc'])}</div></td>"
             f"<td class='num'><strong>{cl['count']}</strong></td>"
             f"<td>{scope_text}</td>"
             f"<td>{html.escape(t_lbl)}</td>"
             f"<td>{sample_links}</td>"
             f"</tr>"
         )
+
+    cluster_rows = [_render_cluster_row(cl) for cl in clusters]
+    outlier_rows = [_render_cluster_row(cl) for cl in outliers]
 
     cat_rows = []
     for cat_id, cnt in cat_counter.most_common():
@@ -1930,6 +2395,11 @@ def render_html_report(
         )
     if ce and ce.get("sample_size_note"):
         alert_banners.append(f"ℹ️ <strong>样本量提示：</strong>{html.escape(ce['sample_size_note'])}。")
+    if axial_info.get("status") == "fallback":
+        alert_banners.append(
+            f"⚠️ <strong>语义轴向归簇异常降级：</strong>轻量归簇调用失败（<code>{html.escape(str(axial_info.get('error') or 'error'))}</code>），"
+            "已自动回退为确定性兜底分组，未丢失任何异常条目。"
+        )
 
     alert_banner_html = ""
     if alert_banners:
@@ -2095,19 +2565,23 @@ def render_html_report(
       <div class="sub">{html.escape(judge_kpi_sub)}</div>
     </div>
     <div class="kpi">
-      <div class="label">共性根因簇 / 头号落点</div>
-      <div class="val" style="font-size:17px;padding-top:6px;">{len(clusters)} 簇 · {html.escape(target_labels.get(target_counter.most_common(1)[0][0], '无') if target_counter else '无异常')}</div>
-      <div class="sub">{f"共涉及 {target_counter.most_common(1)[0][1]} 条异常" if target_counter else "全量健康"}</div>
+      <div class="label">共性问题簇 / 偶发孤例</div>
+      <div class="val" style="font-size:17px;padding-top:6px;">{len(clusters)} 簇 · {len(outliers)} 孤例</div>
+      <div class="sub">{f"头号落点：{html.escape(target_labels.get(target_counter.most_common(1)[0][0], '无'))}（{target_counter.most_common(1)[0][1]} 条）" if target_counter else "全量健康"}</div>
     </div>
   </div>
   {funnel_section}
 
   <div class="section">
-    <h2>共性根因聚类（Root Cause Clusters，共 {len(clusters)} 簇）</h2>
+    <h2>共性根因问题簇（共 {len(clusters)} 簇 · 按严重度 / 病根优先 / 独立用户数排序）</h2>
+    <div class="muted" style="font-size:12.5px;margin:-8px 0 12px;">
+      多标签入簇口径：{cluster_stats.get('total_issue_traces', len(issues))} 条异常轨迹共拆出 <strong>{cluster_stats.get('total_issue_entries', len(issues))} 个</strong>独立问题项（高延迟不再遮蔽叠加的软病根）；命中 ≥{cluster_stats.get('min_cluster_size', DEFAULT_MIN_CLUSTER_SIZE)} 条或 P0 归入共性簇，其余单次偶发隔离至下方孤例区。{'（已启用 1 次轻量语义轴向归簇）' if axial_info.get('status') == 'ok' else ''}
+    </div>
     <table>
-      <thead><tr><th>共性根因</th><th class="num">条数</th><th>流量口径</th><th>修复落点</th><th>直达样本</th></tr></thead>
-      <tbody>{''.join(cluster_rows) if cluster_rows else '<tr><td colspan="5" class="muted">本次窗口无异常命中</td></tr>'}</tbody>
+      <thead><tr><th>共性病灶 / 症状</th><th class="num">条数</th><th>影响用户与口径</th><th>修复落点</th><th>直达样本</th></tr></thead>
+      <tbody>{''.join(cluster_rows) if cluster_rows else '<tr><td colspan="5" class="muted">本次窗口无共性问题簇（单次偶发项见下方孤例区）</td></tr>'}</tbody>
     </table>
+    {f"<details class='sub-details' style='margin-top:14px;'><summary><strong>待观察偶发孤例（仅出现 1 次且非 P0，共 {len(outliers)} 项）</strong></summary><table style='margin-top:8px;'><thead><tr><th>孤例病灶 / 症状</th><th class='num'>条数</th><th>影响用户与口径</th><th>修复落点</th><th>直达样本</th></tr></thead><tbody>{''.join(outlier_rows)}</tbody></table></details>" if outlier_rows else ""}
   </div>
 
   <div class="section">
@@ -2215,6 +2689,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--verifier-reasoning-effort", default="medium", choices=["none", "low", "medium"], help="Reasoning effort for Stage-2 verifier")
     parser.add_argument("--cascade-gray-zone", type=float, default=DEFAULT_CASCADE_GRAY_ZONE, help="Escalate Stage-1 OK verdicts with confidence below this threshold to Stage-2 (default: 0.75)")
     parser.add_argument("--skip-judge", action="store_true", help="Run Layer 1 deterministic rules only (0 token cost)")
+    parser.add_argument("--axial-cluster", action="store_true", help="Opt-in single-call LLM axial clustering for residual root causes (sends regex-redacted diagnosis summaries; adds 1 LLM call)")
+    parser.add_argument("--min-cluster-size", type=int, default=DEFAULT_MIN_CLUSTER_SIZE, help="Min issue count to form a systemic cluster (P0 always forms a cluster; default: 2)")
     parser.add_argument("--latency-threshold", type=float, default=8.5, help="High latency threshold in seconds")
     parser.add_argument("--calibration-file", type=Path, default=None, help="Optional calibration JSON exported by golden_eval.py --save-calibration")
     parser.add_argument("--calibration-max-age-days", type=int, default=DEFAULT_CALIBRATION_MAX_AGE_DAYS, help="Max age in days before flagging calibration drift (default: 30)")
@@ -2228,6 +2704,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--demo", action="store_true", help="Run zero-key offline demo using bundled synthetic traces (no Langfuse/OpenAI required)")
     parser.add_argument("--demo-file", type=Path, default=DEFAULT_DEMO_PATH, help="Optional custom synthetic demo fixture JSON")
     args = parser.parse_args(argv)
+    if args.min_cluster_size < 1:
+        print(f"ERROR: --min-cluster-size must be >= 1, got {args.min_cluster_size}", file=sys.stderr)
+        return 2
 
     if args.demo:
         return run_demo_mode(args)
@@ -2420,8 +2899,31 @@ def main(argv: list[str] | None = None) -> int:
     }
 
     cat_map = {c["id"]: c["name"] for c in taxonomy["categories"]}
+    allowed_targets = _allowed_remediation_targets(taxonomy)
     issues = [r for r in results if r["has_issue"]]
-    clusters = build_root_cause_clusters(issues, cat_map, profile)
+    active_judge = cascade_judge if cascade_judge is not None else stage1_judge
+    axial_reducer = active_judge if (args.axial_cluster and active_judge) else None
+    axial_skip_reason = ""
+    if args.axial_cluster and not stage1_judge:
+        axial_skip_reason = "skip_judge enabled" if args.skip_judge else "missing OPENAI_API_KEY"
+        print(f"      WARN --axial-cluster skipped ({axial_skip_reason}); falling back to deterministic clustering.", file=sys.stderr)
+    cluster_analysis = build_cluster_analysis(
+        issues,
+        cat_map,
+        profile=profile,
+        axial_reducer=axial_reducer,
+        min_cluster_size=args.min_cluster_size,
+        allowed_targets=allowed_targets,
+        axial_requested=args.axial_cluster,
+        axial_skip_reason=axial_skip_reason,
+    )
+    clusters = cluster_analysis["clusters"]
+    outliers = cluster_analysis["outliers"]
+    if cluster_analysis["axial_reduce"]["status"] == "fallback":
+        print(
+            f"      WARN Axial clustering failed (fallback to deterministic): {cluster_analysis['axial_reduce']['error']}",
+            file=sys.stderr,
+        )
 
     sampling_buckets: list[dict[str, Any]] = []
     for b_id in ("T0_EXPLICIT_ISSUE", "T1_USER_CHAT", "T2_COMPLEX_OR_SPECIAL", "T3_PAGE_BASELINE", "T4_SYNTHETIC_CHECK"):
@@ -2477,6 +2979,7 @@ def main(argv: list[str] | None = None) -> int:
             weighted_estimate=weighted_estimate,
             calibration_estimate=calibration_estimate,
             cascade_summary=cascade_summary,
+            cluster_analysis=cluster_analysis,
         ),
         encoding="utf-8",
     )
@@ -2491,6 +2994,8 @@ def main(argv: list[str] | None = None) -> int:
                 "cascade_summary": cascade_summary,
                 "summary": summary,
                 "clusters": clusters,
+                "outliers": outliers,
+                "cluster_analysis": cluster_analysis,
                 "results": results,
             },
             ensure_ascii=False,
@@ -2679,8 +3184,24 @@ def run_demo_mode(args: argparse.Namespace) -> int:
     }
 
     cat_map = {c["id"]: c["name"] for c in taxonomy["categories"]}
+    allowed_targets = _allowed_remediation_targets(taxonomy)
     issues = [r for r in results if r["has_issue"]]
-    clusters = build_root_cause_clusters(issues, cat_map, profile)
+    demo_axial_skip = ""
+    if args.axial_cluster:
+        demo_axial_skip = "offline --demo mode has no live LLM judge"
+        print(f"      WARN --axial-cluster skipped ({demo_axial_skip}); using deterministic clustering.", file=sys.stderr)
+    cluster_analysis = build_cluster_analysis(
+        issues,
+        cat_map,
+        profile=profile,
+        axial_reducer=None,
+        min_cluster_size=args.min_cluster_size,
+        allowed_targets=allowed_targets,
+        axial_requested=args.axial_cluster,
+        axial_skip_reason=demo_axial_skip,
+    )
+    clusters = cluster_analysis["clusters"]
+    outliers = cluster_analysis["outliers"]
 
     sampling_buckets: list[dict[str, Any]] = []
     for b_id in ("T0_EXPLICIT_ISSUE", "T1_USER_CHAT", "T2_COMPLEX_OR_SPECIAL", "T3_PAGE_BASELINE", "T4_SYNTHETIC_CHECK"):
@@ -2736,6 +3257,7 @@ def run_demo_mode(args: argparse.Namespace) -> int:
             weighted_estimate=weighted_estimate,
             calibration_estimate=calibration_estimate,
             cascade_summary=cascade_summary,
+            cluster_analysis=cluster_analysis,
         ),
         encoding="utf-8",
     )
@@ -2750,6 +3272,8 @@ def run_demo_mode(args: argparse.Namespace) -> int:
                 "cascade_summary": cascade_summary,
                 "summary": summary,
                 "clusters": clusters,
+                "outliers": outliers,
+                "cluster_analysis": cluster_analysis,
                 "results": results,
             },
             ensure_ascii=False,

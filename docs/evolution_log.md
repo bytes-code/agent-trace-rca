@@ -7,6 +7,18 @@
 
 ## 演进记录
 
+### 2026-12-31 · V2.1.0（两级多标签问题簇 + 关键路径瓶颈归因 + 独立用户数排序 + 孤例隔离 + 可选轻量轴向归约）
+- **核心架构升级（100% 业务无关、零外部依赖，对标 Transluce Docent / Anthropic Clio / Braintrust / Hamel Axial Coding）**：
+  1. **高延迟归因关键路径自耗时下钻**：`build_trace_digest()` 保留节点 `parent_id` 拓扑（同步纳入草稿匿名映射），`run_layer1_rules()` 的 `_pick_critical_path_bottleneck()` 优先沿父子关键路径下钻，仅在最慢子节点耗时超过父节点自耗时（兼容串行与并发子节点）时继续下钻，彻底避免“慢工具下面挂 0 秒 EVENT / 短子请求被误归到无关快节点”的陷阱；无 `parent_id` 时仅跳过 `AGENT`/`CHAIN`/`WORKFLOW`/`GRAPH` 外壳，兼容旧版 Langfuse `SPAN` 工具与 OpenInference `LLM`；
+  2. **多标签入簇 + 病根/症状分层 + 独立用户数排序**：`build_cluster_analysis()` 展开每条轨迹的全部独立问题项入簇（高延迟不再遮蔽叠加的软病根，同轨迹同簇自动去重），新增 `issue_role`（`root_cause` vs `symptom`）与 `unique_user_count`（受影响独立用户数），按「严重度 → 病根优先于症状 → 真实独立用户数 → 真实条数 → 总条数」排序，防止单用户刷屏高延迟制造假大头；注：`build_root_cause_clusters()` 已同步切换为多标签展开，各簇条数之和可大于异常轨迹数；
+  3. **共性问题簇 vs 偶发孤例物理拆分**：命中 `>= --min-cluster-size`（默认 2，且校验 `>= 1`）或 `P0` 故障归入 `clusters`，单次非 P0 异常隔离至 `outliers` 并在 HTML 报告独立折叠区展示；
+  4. **显式开启的 1 次轻量轴向归约（`--axial-cluster`，默认关闭）**：对未命中预设规则的残余病根问题项（≥2 项时），仅在显式传 `--axial-cluster` 且有可用裁判时发 1 次精简 LLM 调用（发送前先做正则脱敏再截断，不发送完整原始对话，但诊断摘要仍可能包含对话内容的自然语言转述）；当传了 `--axial-cluster` 但无可用裁判（`--skip-judge`/`--demo`/缺 Key）时显式记录 `status="skipped"` 与 `error` 原因并在 `stderr` 打 `WARN`；`remediation_target` 白名单动态合并 `taxonomy` 声明值且不静默篡改自定义落点；不原地修改条目、严格按 `item_id` 回绑、漏认领自动回退确定性兜底、失败优雅降级并显式告警；
+  5. **裁判字段容错与枚举归一化**：`merge_attribution()` 通过 `_as_clean_str()`、`_normalize_severity()` 与 `_normalize_remediation_target()` 对非字符串、大小写及列表字段做归一化保护并保留自定义落点。
+- **可复现验证**：新增 5 项高针对性单测（覆盖 `parent_id` 结构穿透、旧版 Langfuse `SPAN` 工具与 OpenInference `LLM` 穿透、多标签排序/孤例拆分、轴向归约防幻觉/能力检测/无裁判跳过告警/降级/HTML XSS 转义、跨截断边界先脱敏再截断、CLI 校验与自定义落点保留），仓库内 `python3 -m unittest test_trace_rca.py -v` 全量 **27 项单元测试** 含离线 `--demo` 端到端与 `golden_cases.example.json`（2/2）100% 通过。
+
+### 2026-12-31 · V2.0.0（基线保护配额 + 双级盲审级联裁判 + 黄金草稿提名 + Rogan-Gladen 统计校准）
+- **核心架构升级（`b268fc3` + `b3e01da`）**：新增 `--baseline-reserve-ratio` 常规基线保护配额、分层加权无偏大盘还原、双级跨家族盲审级联裁判（`CascadeJudge`）、脱敏黄金候选集自动导出（`build_golden_draft_pack`，含 `PENDING_HUMAN_REVIEW` 硬门禁）、以及基于金标 TPR/TNR 的 Rogan-Gladen 真实异常率去皮校准与漂移告警。
+
 ### 2026-12-31 · V1.5.2（分层抽样预算硬守门 + 先推理后定罪裁判 + 测试流量中缀识别）
 - **核心引擎局部修复（100% 业务无关、配置驱动）**：
   1. **修复 Layer 0 T2 分桶预算超支缺陷**：`sample_high_value_roots()` 中 T2 配额增加 `rem` 硬上限截断（`min(len(pool_t2), rem, max(4, rem // 2))`），杜绝 T0/T1 用满配额后仍多抽 4 条超出 `--limit` 预算的问题；

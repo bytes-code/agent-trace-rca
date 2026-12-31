@@ -793,6 +793,393 @@ class TestTraceRCA(unittest.TestCase):
             self.assertNotEqual(rc_sub, 0)
             self.assertFalse(cal_sub.exists())
 
+    def test_high_latency_penetrates_agent_wrapper_to_leaf_span(self):
+        # AGENT wrapper (14.0s) wraps TOOL (5.3s) and GENERATION (8.2s) -> must attribute to leaf GENERATION, not wrapper
+        digest = {
+            "root_id": "r1",
+            "root_name": "chat",
+            "outcome": "ok",
+            "status_message": "",
+            "latency_s": 14.2,
+            "final_output": "done",
+            "spans": [
+                {"id": "r1", "type": "SPAN", "name": "chat", "level": "DEFAULT", "latency_s": 14.2},
+                {"id": "s_agent", "type": "AGENT", "name": "answer", "level": "DEFAULT", "latency_s": 14.0},
+                {"id": "s_tool", "type": "TOOL", "name": "fetch_history", "level": "DEFAULT", "latency_s": 5.3},
+                {"id": "s_llm", "type": "GENERATION", "name": "answer_llm", "level": "DEFAULT", "latency_s": 8.2},
+            ],
+        }
+        findings = trace_rca.run_layer1_rules(digest, latency_threshold=8.5)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["category"], "HIGH_LATENCY_BOTTLENECK")
+        self.assertEqual(findings[0]["first_failure_span_name"], "answer_llm")
+        self.assertEqual(findings[0]["first_failure_span_id"], "s_llm")
+
+        # OpenInference mixed TOOL(1.0s) + LLM(10.0s) -> must pick LLM, NOT TOOL!
+        digest_oi = {
+            **digest,
+            "spans": [
+                {"id": "r1", "type": "SPAN", "name": "chat", "level": "DEFAULT", "latency_s": 14.2},
+                {"id": "s_chain", "type": "CHAIN", "name": "agent_chain", "level": "DEFAULT", "latency_s": 13.8},
+                {"id": "s_tool", "type": "TOOL", "name": "lookup_user", "level": "DEFAULT", "latency_s": 1.0},
+                {"id": "s_llm", "type": "LLM", "name": "gpt_completion", "level": "DEFAULT", "latency_s": 10.0},
+            ],
+        }
+        f_oi = trace_rca.run_layer1_rules(digest_oi, latency_threshold=8.5)
+        self.assertEqual(f_oi[0]["first_failure_span_name"], "gpt_completion")
+        self.assertEqual(f_oi[0]["first_failure_span_id"], "s_llm")
+
+        # Legacy Langfuse SPAN tool (10.0s) vs GENERATION (2.0s) without parent_id -> must pick SPAN tool!
+        digest_legacy_span = {
+            **digest,
+            "spans": [
+                {"id": "r1", "type": "SPAN", "name": "chat", "level": "DEFAULT", "latency_s": 14.2},
+                {"id": "s_agent", "type": "AGENT", "name": "answer", "level": "DEFAULT", "latency_s": 13.5},
+                {"id": "s_span_tool", "type": "SPAN", "name": "db_query_tool", "level": "DEFAULT", "latency_s": 10.0},
+                {"id": "s_gen", "type": "GENERATION", "name": "answer_llm", "level": "DEFAULT", "latency_s": 2.0},
+            ],
+        }
+        f_leg = trace_rca.run_layer1_rules(digest_legacy_span, latency_threshold=8.5)
+        self.assertEqual(f_leg[0]["first_failure_span_name"], "db_query_tool")
+        self.assertEqual(f_leg[0]["first_failure_span_id"], "s_span_tool")
+
+        # Structural parent_id tree: wrapper SPAN (13s) has child SPAN tool (10s) and GENERATION (2s) -> must skip parent wrapper SPAN and pick leaf SPAN tool!
+        digest_tree = {
+            **digest,
+            "spans": [
+                {"id": "r1", "type": "SPAN", "name": "chat", "level": "DEFAULT", "latency_s": 14.2},
+                {"id": "s_wrap", "parent_id": "r1", "type": "SPAN", "name": "orchestrator_step", "level": "DEFAULT", "latency_s": 13.0},
+                {"id": "s_leaf_span", "parent_id": "s_wrap", "type": "SPAN", "name": "slow_http_span", "level": "DEFAULT", "latency_s": 10.0},
+                {"id": "s_leaf_gen", "parent_id": "s_wrap", "type": "GENERATION", "name": "answer_llm", "level": "DEFAULT", "latency_s": 2.0},
+            ],
+        }
+        f_tree = trace_rca.run_layer1_rules(digest_tree, latency_threshold=8.5)
+        self.assertEqual(f_tree[0]["first_failure_span_name"], "slow_http_span")
+        self.assertEqual(f_tree[0]["first_failure_span_id"], "s_leaf_span")
+
+        # Critical-path self-time: slow TOOL (10.0s) with short child EVENT (0s) / http_get (0.1s) vs sibling GENERATION (2.0s)
+        # MUST stop at slow_search_tool (self_time=9.9s >> 0.1s), NOT misattribute to answer_llm (2.0s)!
+        digest_slow_with_tiny_child = {
+            **digest,
+            "spans": [
+                {"id": "r1", "type": "SPAN", "name": "chat", "level": "DEFAULT", "latency_s": 12.5},
+                {"id": "s_agent", "parent_id": "r1", "type": "AGENT", "name": "answer", "level": "DEFAULT", "latency_s": 12.4},
+                {"id": "s_tool", "parent_id": "s_agent", "type": "TOOL", "name": "slow_search_tool", "level": "DEFAULT", "latency_s": 10.0},
+                {"id": "s_sub_http", "parent_id": "s_tool", "type": "SPAN", "name": "http_get", "level": "DEFAULT", "latency_s": 0.1},
+                {"id": "s_sub_evt", "parent_id": "s_tool", "type": "EVENT", "name": "cache_miss", "level": "DEFAULT", "latency_s": 0.0},
+                {"id": "s_gen", "parent_id": "s_agent", "type": "GENERATION", "name": "answer_llm", "level": "DEFAULT", "latency_s": 2.0},
+            ],
+        }
+        f_tiny_child = trace_rca.run_layer1_rules(digest_slow_with_tiny_child, latency_threshold=8.5)
+        self.assertEqual(f_tiny_child[0]["first_failure_span_name"], "slow_search_tool")
+        self.assertEqual(f_tiny_child[0]["first_failure_span_id"], "s_tool")
+
+        # Multi-level critical-path drill-down: AGENT (12.5s) -> TOOL (10.0s) -> deep_rpc (9.5s) + fast_log (0.1s)
+        digest_deep_cp = {
+            **digest,
+            "spans": [
+                {"id": "r1", "type": "SPAN", "name": "chat", "level": "DEFAULT", "latency_s": 12.5},
+                {"id": "s_agent", "parent_id": "r1", "type": "AGENT", "name": "answer", "level": "DEFAULT", "latency_s": 12.4},
+                {"id": "s_tool", "parent_id": "s_agent", "type": "TOOL", "name": "wrapper_tool", "level": "DEFAULT", "latency_s": 10.0},
+                {"id": "s_rpc", "parent_id": "s_tool", "type": "SPAN", "name": "grpc/deep_rpc", "level": "DEFAULT", "latency_s": 9.5},
+                {"id": "s_log", "parent_id": "s_tool", "type": "EVENT", "name": "fast_log", "level": "DEFAULT", "latency_s": 0.1},
+                {"id": "s_gen", "parent_id": "s_agent", "type": "GENERATION", "name": "answer_llm", "level": "DEFAULT", "latency_s": 2.0},
+            ],
+        }
+        f_deep = trace_rca.run_layer1_rules(digest_deep_cp, latency_threshold=8.5)
+        self.assertEqual(f_deep[0]["first_failure_span_name"], "grpc/deep_rpc")
+        self.assertEqual(f_deep[0]["first_failure_span_id"], "s_rpc")
+
+        # When no leaf spans exist (wrappers only), safely falls back to slowest non-root span
+        digest_no_leaf = {
+            **digest,
+            "spans": [
+                {"id": "r1", "type": "SPAN", "name": "chat", "level": "DEFAULT", "latency_s": 14.2},
+                {"id": "s_agent", "type": "AGENT", "name": "answer", "level": "DEFAULT", "latency_s": 14.0},
+            ],
+        }
+        f2 = trace_rca.run_layer1_rules(digest_no_leaf, latency_threshold=8.5)
+        self.assertEqual(f2[0]["first_failure_span_name"], "answer")
+
+    def test_multilabel_clustering_root_cause_priority_unique_users_and_outliers(self):
+        cat_map = {
+            "HIGH_LATENCY_BOTTLENECK": "高延迟体验瓶颈",
+            "DATA_HALLUCINATION": "数据幻觉或事实矛盾",
+            "SKILL_OR_TOOL_WASTE": "技能或工具浪费",
+            "TOOL_OR_BACKEND_ERROR": "工具报错",
+            "SYCOPHANCY_OR_CONTRADICTION": "逢迎矛盾",
+        }
+        # 5 latency-only traces all from 1 heavy user u_heavy; 2 of them ALSO have SKILL_OR_TOOL_WASTE
+        issues = []
+        for i in range(5):
+            iss_list = [
+                {
+                    "source": "代码规则", "category": "HIGH_LATENCY_BOTTLENECK", "severity": "P2",
+                    "first_failure_span_name": "fetch_history", "causal_chain": "耗时超阈值",
+                    "remediation_target": "backend_code",
+                }
+            ]
+            if i < 2:
+                iss_list.append({
+                    "source": "AI 裁判", "category": "SKILL_OR_TOOL_WASTE", "severity": "P2",
+                    "first_failure_span_name": "skill", "causal_chain": "空触发分析技能",
+                    "remediation_target": "skill_prompt",
+                })
+            issues.append({
+                "trace_id": f"lat_{i}", "root_id": f"rl_{i}", "user_id": "u_heavy",
+                "traffic_type": "real_user", "has_issue": True, "severity": "P2",
+                "primary_category": "HIGH_LATENCY_BOTTLENECK", "remediation_target": "backend_code",
+                "issues": iss_list, "tools": [],
+            })
+        # 3 hallucinations across 3 distinct real users (u1, u2, u3)
+        for idx, uid in enumerate(("u1", "u2", "u3")):
+            issues.append({
+                "trace_id": f"hal_{idx}", "root_id": f"rh_{idx}", "user_id": uid,
+                "traffic_type": "real_user", "has_issue": True, "severity": "P2",
+                "primary_category": "DATA_HALLUCINATION", "remediation_target": "system_prompt",
+                "issues": [{
+                    "source": "AI 裁判", "category": "DATA_HALLUCINATION", "severity": "P2",
+                    "first_failure_span_name": "answer_llm", "causal_chain": "事实矛盾",
+                    "remediation_target": "system_prompt",
+                }],
+                "tools": [],
+            })
+        # 1 P0 single trace (must stay in systemic clusters, not demoted to outliers!)
+        issues.append({
+            "trace_id": "p0_once", "root_id": "rp0", "user_id": "u_p0",
+            "traffic_type": "real_user", "has_issue": True, "severity": "P0",
+            "primary_category": "TOOL_OR_BACKEND_ERROR", "remediation_target": "backend_code",
+            "issues": [{
+                "source": "代码规则", "category": "TOOL_OR_BACKEND_ERROR", "severity": "P0",
+                "first_failure_span_name": "billing_rpc", "causal_chain": "RPC 500",
+                "remediation_target": "backend_code",
+            }],
+            "tools": [],
+        })
+        # 1 P2 one-off sycophancy (must be isolated into outliers!)
+        issues.append({
+            "trace_id": "syc_once", "root_id": "rsyc", "user_id": "u_syc",
+            "traffic_type": "real_user", "has_issue": True, "severity": "P2",
+            "primary_category": "SYCOPHANCY_OR_CONTRADICTION", "remediation_target": "system_prompt",
+            "issues": [{
+                "source": "AI 裁判", "category": "SYCOPHANCY_OR_CONTRADICTION", "severity": "P2",
+                "first_failure_span_name": "answer_llm", "causal_chain": "无故道歉",
+                "remediation_target": "system_prompt",
+            }],
+            "tools": [],
+        })
+
+        pack = trace_rca.build_cluster_analysis(issues, cat_map, min_cluster_size=2)
+        clusters = pack["clusters"]
+        outliers = pack["outliers"]
+        keys = [c["key"] for c in clusters]
+
+        # Multi-label: SKILL_OR_TOOL_WASTE must NOT be swallowed by HIGH_LATENCY_BOTTLENECK
+        self.assertIn("SKILL_OR_TOOL_WASTE:skill", keys)
+        # Single-off P0 stays in systemic clusters; single-off P2 moves to outliers
+        self.assertEqual(clusters[0]["severity"], "P0")
+        self.assertEqual([o["key"] for o in outliers], ["SYCOPHANCY_OR_CONTRADICTION:answer_llm"])
+        # Among P2 clusters: root_cause (DATA_HALLUCINATION 3 users > SKILL_OR_TOOL_WASTE 1 user) ranks before symptom (HIGH_LATENCY 1 user x 5)
+        p2_clusters = [c for c in clusters if c["severity"] == "P2"]
+        self.assertEqual(p2_clusters[0]["key"], "DATA_HALLUCINATION:answer_llm")
+        self.assertEqual(p2_clusters[0]["unique_user_count"], 3)
+        self.assertEqual(p2_clusters[1]["key"], "SKILL_OR_TOOL_WASTE:skill")
+        self.assertEqual(p2_clusters[1]["issue_role"], "root_cause")
+        self.assertEqual(p2_clusters[2]["key"], "HIGH_LATENCY:fetch_history")
+        self.assertEqual(p2_clusters[2]["issue_role"], "symptom")
+        self.assertEqual(p2_clusters[2]["unique_user_count"], 1)
+        self.assertEqual(p2_clusters[2]["count"], 5)
+
+    def test_axial_clustering_reduce_verification_and_graceful_fallback(self):
+        cat_map = {
+            "DATA_HALLUCINATION": "数据幻觉",
+            "UNKNOWN_NEW_FAILURE": "未知新问题",
+        }
+        issues = [
+            {
+                "trace_id": f"t_{i}", "root_id": f"r_{i}", "user_id": f"u_{i}",
+                "traffic_type": "real_user", "has_issue": True, "severity": "P2",
+                "primary_category": "DATA_HALLUCINATION" if i < 2 else "UNKNOWN_NEW_FAILURE",
+                "remediation_target": "system_prompt",
+                "issues": [{
+                    "source": "AI 裁判",
+                    "category": "DATA_HALLUCINATION" if i < 2 else "UNKNOWN_NEW_FAILURE",
+                    "severity": "P2",
+                    "first_failure_span_name": "answer_llm",
+                    "causal_chain": f"具体诊断 {i}",
+                    "remediation_target": "system_prompt",
+                    "actionable_fix": f"修改建议 {i}",
+                }],
+                "tools": [],
+            }
+            for i in range(3)
+        ]
+
+        class StubReducer:
+            def cluster_issue_items(self, items, cm):
+                # Merge I0 & I1, inject hallucinated ID I999 + duplicate I0, invalid target, XSS payload, and omit I2
+                return [{
+                    "title": "退款状态<script>alert(1)</script>误述",
+                    "desc": "两条均把处理中订单误述为已退款<img src=x onerror=alert(1)>",
+                    "remediation_target": "invalid_enum_target",
+                    "item_ids": ["I0", "I1", "I0", "I999"],
+                }]
+
+        pack = trace_rca.build_cluster_analysis(issues, cat_map, axial_reducer=StubReducer(), min_cluster_size=2)
+        self.assertEqual(pack["axial_reduce"]["status"], "ok")
+        self.assertEqual(pack["axial_reduce"]["merged_clusters"], 1)
+        self.assertEqual(len(pack["clusters"]), 1)
+        self.assertEqual(pack["clusters"][0]["clustering_method"], "axial_llm")
+        self.assertEqual(pack["clusters"][0]["count"], 2)
+        self.assertEqual(pack["clusters"][0]["unique_user_count"], 2)
+        # Invalid remediation_target from LLM must be rejected (keep original valid target)
+        self.assertEqual(pack["clusters"][0]["remediation_target"], "system_prompt")
+        # Unclaimed I2 must NOT be dropped -> safely routed to deterministic fallback outlier
+        self.assertEqual(len(pack["outliers"]), 1)
+        self.assertEqual(pack["outliers"][0]["traces"][0]["trace_id"], "t_2")
+
+        # Reducer without cluster_issue_items capability (e.g. non-supporting judge) -> skipped, NOT fallback
+        class NoAxialCapJudge:
+            pass
+
+        pack_skip = trace_rca.build_cluster_analysis(issues, cat_map, axial_reducer=NoAxialCapJudge(), min_cluster_size=2)
+        self.assertFalse(pack_skip["axial_reduce"]["enabled"])
+        self.assertEqual(pack_skip["axial_reduce"]["status"], "skipped")
+
+        # Broken reducer raising runtime TypeError -> MUST invoke strictly ONCE (no duplicate paid call!) and fallback cleanly
+        class TypeErrorReducer:
+            def __init__(self):
+                self.calls = 0
+
+            def cluster_issue_items(self, items, cm, allowed_targets=None):
+                self.calls += 1
+                raise TypeError("'NoneType' object is not subscriptable")
+
+        te_red = TypeErrorReducer()
+        pack_te = trace_rca.build_cluster_analysis(issues, cat_map, axial_reducer=te_red, min_cluster_size=2)
+        self.assertEqual(te_red.calls, 1)
+        self.assertEqual(pack_te["axial_reduce"]["status"], "fallback")
+        self.assertIn("not subscriptable", pack_te["axial_reduce"]["error"])
+
+        # CascadeJudge.cluster_issue_items delegates to stage1_judge strictly once
+        cascade_wrap = trace_rca.CascadeJudge(StubReducer(), NoAxialCapJudge())
+        pack_casc = trace_rca.build_cluster_analysis(issues, cat_map, axial_reducer=cascade_wrap, min_cluster_size=2)
+        self.assertEqual(pack_casc["axial_reduce"]["status"], "ok")
+        self.assertEqual(pack_casc["axial_reduce"]["merged_clusters"], 1)
+
+        # Broken reducer -> graceful fallback with warning audit and zero dropped items & no mutation
+        class BrokenReducer:
+            def cluster_issue_items(self, items, cm):
+                raise RuntimeError("rate limit 429")
+
+        pack_fb = trace_rca.build_cluster_analysis(issues, cat_map, axial_reducer=BrokenReducer(), min_cluster_size=2)
+        self.assertEqual(pack_fb["axial_reduce"]["status"], "fallback")
+        self.assertIn("429", pack_fb["axial_reduce"]["error"])
+        total_kept = sum(c["count"] for c in pack_fb["clusters"]) + sum(o["count"] for o in pack_fb["outliers"])
+        self.assertEqual(total_kept, 3)
+
+        # Render HTML with XSS payload from LLM axial cluster -> must be escaped!
+        taxonomy = json.loads((Path(__file__).parent / "taxonomy.example.json").read_text(encoding="utf-8"))
+        full_issues = [
+            {**it, "root_name": "chat", "session_id": "s", "start_time": "2026-12-31T00:00:00Z",
+             "latency_s": 2.0, "outcome": "ok", "question": "q", "root_input": "q",
+             "history_turns": [], "final_output": "a", "first_failure_span_id": "r",
+             "first_failure_span_name": "answer_llm", "causal_chain": "c", "actionable_fix": "fix"}
+            for it in issues
+        ]
+        html_xss = trace_rca.render_html_report(
+            full_issues,
+            taxonomy,
+            {"report_date": "2026-12-31", "env": "prod", "hours": 24, "judge_model": "gpt-4o-mini",
+             "trace_ui_url_template": "", "session_ui_url_template": ""},
+            cluster_analysis=pack,
+        )
+        self.assertNotIn("<script>alert(1)</script>", html_xss)
+        self.assertNotIn("<img src=x onerror=alert(1)>", html_xss)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html_xss)
+
+        # Render HTML with fallback warning + outliers section
+        html_out = trace_rca.render_html_report(
+            full_issues,
+            taxonomy,
+            {"report_date": "2026-12-31", "env": "prod", "hours": 24, "judge_model": "gpt-4o-mini",
+             "trace_ui_url_template": "", "session_ui_url_template": ""},
+            cluster_analysis=pack_fb,
+        )
+        self.assertIn("语义轴向归簇异常降级", html_out)
+        self.assertIn("待观察偶发孤例", html_out)
+
+        # CLI validation: --min-cluster-size < 1 must exit non-zero cleanly
+        self.assertEqual(trace_rca.main(["--demo", "--min-cluster-size", "0"]), 2)
+
+        # CLI warning & audit: --demo --axial-cluster must explicitly record skipped reason (never silent!)
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rc_ax = trace_rca.main(["--demo", "--axial-cluster", "--out-dir", tmpdir])
+            self.assertEqual(rc_ax, 0)
+            rep_ax = json.loads((Path(tmpdir) / "demo-trace-rca.json").read_text(encoding="utf-8"))
+            ax_info = rep_ax["cluster_analysis"]["axial_reduce"]
+            self.assertTrue(ax_info["requested"])
+            self.assertEqual(ax_info["status"], "skipped")
+            self.assertIn("demo", ax_info["error"])
+
+    def test_merge_attribution_non_string_judge_fields_do_not_crash(self):
+        digest = {
+            "trace_id": "t_nonstr", "root_id": "r_nonstr", "root_name": "chat",
+            "user_id": "u1", "session_id": "s1", "start_time": "2026-12-31T01:00:00Z",
+            "latency_s": 2.0, "outcome": "ok", "status_message": "",
+            "question": "q", "final_output": "a", "spans": [],
+        }
+        malformed_judge = {
+            "has_issue": True,
+            "severity": "P2",
+            "primary_category": "DATA_HALLUCINATION",
+            "causal_chain": ["step 1", "step 2"],
+            "remediation_target": ["system_prompt"],
+            "actionable_fix": ["fix 1"],
+        }
+        merged = trace_rca.merge_attribution(digest, [], malformed_judge)
+        self.assertTrue(merged["has_issue"])
+        self.assertIn("step 1", merged["causal_chain"])
+        # List remediation_target must be normalized to valid enum, not JSON string '["system_prompt"]'
+        self.assertEqual(merged["remediation_target"], "system_prompt")
+        # Custom remediation_target from business taxonomy must be preserved (never silently overwritten)
+        custom_target_judge = {**malformed_judge, "severity": "p1", "remediation_target": "billing_service"}
+        merged_custom = trace_rca.merge_attribution(digest, [], custom_target_judge)
+        self.assertEqual(merged_custom["remediation_target"], "billing_service")
+        self.assertEqual(merged_custom["severity"], "P1")
+
+    def test_axial_cluster_redacts_before_truncating_boundary_secrets(self):
+        captured: dict[str, object] = {}
+
+        class InspectJudge(trace_rca.OpenAIJudge):
+            def _chat_json(self, system_prompt, user_payload, max_completion_tokens=2000):
+                captured["system_prompt"] = system_prompt
+                captured["payload"] = user_payload
+                return {"clusters": []}
+
+        judge = InspectJudge("fake-key", "https://example.com/v1", "gpt-4o-mini")
+        # Place a 16-digit ID right across the 240-char truncation boundary, plus an email
+        boundary_chain = ("A" * 233) + " 9876543210987654 user.secret@example.com"
+        judge.cluster_issue_items(
+            [{
+                "item_id": "I0",
+                "category": "DATA_HALLUCINATION",
+                "severity": "P2",
+                "span_name": "tool_user_9876543210987654",
+                "remediation_target": "system_prompt",
+                "causal_chain": boundary_chain,
+            }],
+            {"DATA_HALLUCINATION": "数据幻觉"},
+            allowed_targets={"system_prompt", "billing_service"},
+        )
+        self.assertIn('"billing_service"', str(captured["system_prompt"]))
+        sent_item = captured["payload"]["items"][0]  # type: ignore[index]
+        self.assertNotIn("987654", sent_item["causal_chain"])
+        self.assertNotIn("example.com", sent_item["causal_chain"])
+        self.assertNotIn("987654", sent_item["span_name"])
+        self.assertIn("[REDACTED_NUM]", sent_item["span_name"])
+
 
 if __name__ == "__main__":
     unittest.main()
