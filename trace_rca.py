@@ -348,7 +348,7 @@ class OpenAIJudge:
             '  "causal_chain": "<大白话说明：第几步做了什么 -> 导致最终回复哪里错了；无问题写 正常>",\n'
             '  "remediation_target": "system_prompt" | "skill_prompt" | "tool_schema" | "retrieval_or_memory" | "backend_code" | "client_ux" | "none",\n'
             '  "actionable_fix": "<具体可执行的修改建议；无问题留空>",\n'
-            '  "confidence": 0.0\n'
+            '  "confidence": 0.92\n'
             "}"
         )
 
@@ -914,13 +914,14 @@ def calibrate_issue_rate(
     current_judge_model: str = "",
     current_verifier_model: str = "",
     current_taxonomy_version: str = "",
+    current_mode: str = "",
     max_age_days: int = DEFAULT_CALIBRATION_MAX_AGE_DAYS,
     now_utc: datetime | None = None,
 ) -> dict[str, Any]:
     """
     Rogan-Gladen bias correction:
       pi = (p_hat - (1 - TNR)) / (TPR + TNR - 1)
-    Also checks model / verifier / taxonomy / age drift so stale calibrations warn loudly.
+    Also checks mode / model / verifier / taxonomy / age drift so stale calibrations warn loudly.
     """
     tpr = float(calibration_data.get("tpr", 0.0))
     tnr = float(calibration_data.get("tnr", 0.0))
@@ -928,13 +929,21 @@ def calibrate_issue_rate(
     neg_count = int(calibration_data.get("neg_count", 0))
     youden_j = tpr + tnr - 1.0
 
+    cal_mode = str(calibration_data.get("mode") or "").strip()
     cal_judge = str(calibration_data.get("judge_model") or "").strip()
     cal_verifier = str(calibration_data.get("verifier_model") or "").strip()
     cal_tax = str(calibration_data.get("taxonomy_version") or "").strip()
     cal_at_str = str(calibration_data.get("calibrated_at") or "").strip()
 
+    eff_mode = current_mode.strip() or (
+        "layer1_only" if current_judge_model == "SKIP"
+        else ("two_stage_cascade" if current_verifier_model else ("single_judge" if current_judge_model else ""))
+    )
+
     drift_warnings: list[str] = []
-    if cal_judge and current_judge_model and current_judge_model != "SKIP" and cal_judge != current_judge_model:
+    if cal_mode and eff_mode and cal_mode != eff_mode:
+        drift_warnings.append(f"运行模式不一致（校准时: {cal_mode} → 当前: {eff_mode}）")
+    if cal_judge and current_judge_model and cal_judge != current_judge_model:
         drift_warnings.append(f"裁判模型已变更（校准时: {cal_judge} → 当前: {current_judge_model}）")
     if (cal_verifier or current_verifier_model) and cal_verifier != current_verifier_model:
         drift_warnings.append(f"二级复核模型配置已变更（校准时: {cal_verifier or '无'} → 当前: {current_verifier_model or '无'}）")
@@ -1001,28 +1010,36 @@ def calibrate_issue_rate(
 
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _SECRET_RE = re.compile(
-    r"(?:Bearer\s+[A-Za-z0-9._\-]{16,}|(?:sk|pk)(?:-[A-Za-z0-9_]+)?-[A-Za-z0-9]{16,})"
+    r"(?:Bearer\s+[A-Za-z0-9._\-/+=]{12,}"
+    r"|\b(?:sk|pk)-[A-Za-z0-9_\-]{12,}"
+    r"|\bAKIA[0-9A-Z]{16}\b"
+    r"|\bgh[pousr]_[A-Za-z0-9]{20,}\b)"
 )
 _LONG_DIGITS_RE = re.compile(r"(?<!\d)\d{11,19}(?!\d)")
 
 
-def redact_sensitive_text(text: str) -> str:
-    """Scrub emails, API keys/Bearer tokens, and phone/card-like digit sequences from draft fixtures."""
+def redact_sensitive_text(text: str, literal_replacements: list[tuple[str, str]] | None = None) -> str:
+    """Scrub emails, API keys/Bearer tokens, phone/card digit sequences, and exact user/session/trace IDs."""
     if not text:
         return text
-    cleaned = _SECRET_RE.sub("[REDACTED_SECRET]", text)
+    cleaned = text
+    if literal_replacements:
+        for raw_val, replacement in literal_replacements:
+            if raw_val and len(raw_val) >= 4:
+                cleaned = cleaned.replace(raw_val, replacement)
+    cleaned = _SECRET_RE.sub("[REDACTED_SECRET]", cleaned)
     cleaned = _EMAIL_RE.sub("[REDACTED_EMAIL]", cleaned)
     cleaned = _LONG_DIGITS_RE.sub("[REDACTED_NUM]", cleaned)
     return cleaned
 
 
-def _redact_obj(val: Any) -> Any:
+def _redact_obj(val: Any, literal_replacements: list[tuple[str, str]] | None = None) -> Any:
     if isinstance(val, str):
-        return redact_sensitive_text(val)
+        return redact_sensitive_text(val, literal_replacements=literal_replacements)
     if isinstance(val, list):
-        return [_redact_obj(v) for v in val]
+        return [_redact_obj(v, literal_replacements=literal_replacements) for v in val]
     if isinstance(val, dict):
-        return {k: _redact_obj(v) for k, v in val.items()}
+        return {k: _redact_obj(v, literal_replacements=literal_replacements) for k, v in val.items()}
     return val
 
 
@@ -1104,24 +1121,69 @@ def build_golden_draft_pack(
     cases: list[dict[str, Any]] = []
     for idx, (r, reason) in enumerate(chosen, 1):
         raw_digest = digests_by_id[r["trace_id"]]
-        clean_digest = _redact_obj({
-            "trace_id": f"draft-trace-{idx:03d}",
-            "root_id": f"draft-root-{idx:03d}",
-            "root_name": raw_digest.get("root_name", ""),
-            "user_id": f"draft_user_{idx:03d}",
-            "session_id": f"draft_sess_{idx:03d}",
-            "start_time": raw_digest.get("start_time", ""),
-            "latency_s": raw_digest.get("latency_s", 0.0),
-            "outcome": raw_digest.get("outcome", "ok"),
-            "status_message": raw_digest.get("status_message", ""),
-            "question": raw_digest.get("question", ""),
-            "final_output": raw_digest.get("final_output", ""),
-            "spans": raw_digest.get("spans", []),
-        })
+        draft_trace_id = f"draft-trace-{idx:03d}"
+        draft_root_id = f"draft-root-{idx:03d}"
+        draft_user_id = f"draft_user_{idx:03d}"
+        draft_sess_id = f"draft_sess_{idx:03d}"
+
+        orig_trace_id = str(raw_digest.get("trace_id") or "")
+        orig_root_id = str(raw_digest.get("root_id") or "")
+        orig_user_id = str(raw_digest.get("user_id") or "")
+        orig_sess_id = str(raw_digest.get("session_id") or "")
+
+        # Pseudonymize every span ID while preserving root_id == span["id"] invariant for Layer 1 rules
+        raw_spans = raw_digest.get("spans") or []
+        span_id_map: dict[str, str] = {}
+        if orig_root_id:
+            span_id_map[orig_root_id] = draft_root_id
+        span_seq = 1
+        for sp in raw_spans:
+            sp_id = str(sp.get("id") or "")
+            if sp_id and sp_id not in span_id_map:
+                span_id_map[sp_id] = f"draft-span-{idx:03d}-{span_seq:02d}"
+                span_seq += 1
+
+        literal_reps: list[tuple[str, str]] = [
+            (orig_trace_id, draft_trace_id),
+            (orig_root_id, draft_root_id),
+            (orig_user_id, draft_user_id),
+            (orig_sess_id, draft_sess_id),
+        ]
+        for orig_sp_id, new_sp_id in span_id_map.items():
+            if orig_sp_id != orig_root_id:
+                literal_reps.append((orig_sp_id, new_sp_id))
+        # Replace longest identifiers first to prevent partial prefix substitution
+        literal_reps = sorted([(k, v) for k, v in literal_reps if k], key=lambda kv: len(kv[0]), reverse=True)
+
+        clean_spans: list[dict[str, Any]] = []
+        for sp in raw_spans:
+            sp_copy = dict(sp)
+            sp_id = str(sp_copy.get("id") or "")
+            if sp_id in span_id_map:
+                sp_copy["id"] = span_id_map[sp_id]
+            clean_spans.append(_redact_obj(sp_copy, literal_replacements=literal_reps))
+
+        clean_digest = _redact_obj(
+            {
+                "trace_id": draft_trace_id,
+                "root_id": draft_root_id,
+                "root_name": raw_digest.get("root_name", ""),
+                "user_id": draft_user_id,
+                "session_id": draft_sess_id,
+                "start_time": raw_digest.get("start_time", ""),
+                "latency_s": raw_digest.get("latency_s", 0.0),
+                "outcome": raw_digest.get("outcome", "ok"),
+                "status_message": raw_digest.get("status_message", ""),
+                "question": raw_digest.get("question", ""),
+                "final_output": raw_digest.get("final_output", ""),
+                "spans": clean_spans,
+            },
+            literal_replacements=literal_reps,
+        )
         if raw_digest.get("llm_context"):
-            clean_digest["llm_context"] = _redact_obj(raw_digest["llm_context"])
+            clean_digest["llm_context"] = _redact_obj(raw_digest["llm_context"], literal_replacements=literal_reps)
         if raw_digest.get("page_context"):
-            clean_digest["page_context"] = _redact_obj(raw_digest["page_context"])
+            clean_digest["page_context"] = _redact_obj(raw_digest["page_context"], literal_replacements=literal_reps)
 
         reason_cn = {
             "cascade_disagreement": "初筛与复核裁判存在分歧（最高标注价值），请人工终裁",
@@ -1143,7 +1205,7 @@ def build_golden_draft_pack(
                 "has_issue": bool(r.get("has_issue")),
                 "severity": r.get("severity", "NONE"),
                 "primary_category": r.get("primary_category", "OK"),
-                "causal_chain": redact_sensitive_text(r.get("causal_chain", "")),
+                "causal_chain": redact_sensitive_text(r.get("causal_chain", ""), literal_replacements=literal_reps),
                 "cascade_audit": r.get("cascade_audit"),
             },
             "expected": {
@@ -1852,6 +1914,15 @@ def render_html_report(
             f"（<code>{html.escape(cs.get('stage2_model', ''))}</code>）属于同一模型家族（{html.escape(cs.get('stage1_family', ''))}），"
             "存在同源误杀共振风险，建议跨模型家族配置。"
         )
+    if cs and cs.get("error_fallback", 0) > 0:
+        alert_banners.append(
+            f"⚠️ <strong>二级复核裁判异常降级：</strong>共 <strong>{cs['error_fallback']}</strong> 条升级复核请求失败，"
+            "已自动回退采用初筛裁判结论，请检查二级复核密钥、接口兼容性与限流状态。"
+        )
+    if ce and ce.get("status") == "uncalibratable":
+        alert_banners.append(
+            f"⚠️ <strong>统计校准未生效：</strong>{html.escape(str(ce.get('reason') or '校准参数无效'))}，当前报告仍展示未去皮的加权原始率。"
+        )
     if ce and ce.get("drift_warnings"):
         w_text = "；".join(ce["drift_warnings"])
         alert_banners.append(
@@ -1884,8 +1955,9 @@ def render_html_report(
     if cs and cs.get("enabled"):
         judge_kpi_label = "双级裁判漏斗（初筛 → 旗舰复核）"
         judge_kpi_val = f"{cs['escalated']} / {cs['stage1_total']}"
+        fallback_note = f" · 复核异常回退 {cs['error_fallback']} 条" if cs.get("error_fallback") else ""
         judge_kpi_sub = (
-            f"旗舰复核推翻误杀 {cs['overturned_fp']} 条 · 灰区捞回漏报 {cs['caught_gray_fn']} 条 · 分歧 {cs['disagreements']} 条"
+            f"旗舰复核推翻误杀 {cs['overturned_fp']} 条 · 灰区捞回漏报 {cs['caught_gray_fn']} 条 · 分歧 {cs['disagreements']} 条{fallback_note}"
         )
     else:
         judge_kpi_label = "检出来源（硬规则 / AI 裁判）"
@@ -2306,6 +2378,12 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 if cascade_judge is not None:
                     l2, audit = cascade_judge.judge_trace_with_audit(taxonomy, d, l1, profile=profile)
+                    if audit and audit.get("outcome") == "stage2_error_fallback":
+                        print(
+                            f"      WARN Stage-2 verifier failed tid={d['trace_id'][:10]} "
+                            f"(fallback to Stage-1): {audit.get('stage2_error', '')}",
+                            file=sys.stderr,
+                        )
                 else:
                     l2 = stage1_judge.judge_trace(taxonomy, d, l1, profile=profile)
             except Exception as e:
@@ -2365,12 +2443,14 @@ def main(argv: list[str] | None = None) -> int:
     cascade_summary = summarize_cascade_audits(results, stage1_model=judge_model, stage2_model=active_verifier_model)
     calibration_estimate = None
     if calibration_data is not None:
+        cur_mode = "layer1_only" if not stage1_judge else ("two_stage_cascade" if cascade_judge else "single_judge")
         calibration_estimate = calibrate_issue_rate(
             raw_rate_pct=weighted_estimate["weighted_issue_rate_pct"],
             calibration_data=calibration_data,
             current_judge_model=meta["stage1_model"],
             current_verifier_model=active_verifier_model,
             current_taxonomy_version=meta["taxonomy_version"],
+            current_mode=cur_mode,
             max_age_days=args.calibration_max_age_days,
         )
 
@@ -2434,16 +2514,21 @@ def main(argv: list[str] | None = None) -> int:
         f"(explicit={window_overview['real_user_explicit_issues']}/{window_overview['real_user_explicit_rate_pct']}%) | "
         f"weighted_issue_rate={weighted_estimate['weighted_issue_rate_pct']}% (coverage={weighted_estimate['coverage_pct']}%)"
     )
-    if calibration_estimate and calibration_estimate.get("status") == "ok":
-        print(
-            f"  Calibrated true rate: {calibration_estimate['calibrated_rate_pct']}% "
-            f"(raw={calibration_estimate['raw_rate_pct']}%, stale={calibration_estimate['is_stale']})"
-        )
+    if calibration_estimate:
+        if calibration_estimate.get("status") == "ok":
+            print(
+                f"  Calibrated true rate: {calibration_estimate['calibrated_rate_pct']}% "
+                f"(raw={calibration_estimate['raw_rate_pct']}%, stale={calibration_estimate['is_stale']})"
+            )
+            if calibration_estimate.get("drift_warnings"):
+                print(f"  WARN Calibration drift: {'; '.join(calibration_estimate['drift_warnings'])}", file=sys.stderr)
+        else:
+            print(f"  WARN Calibration not applied: {calibration_estimate.get('reason', 'uncalibratable')}", file=sys.stderr)
     if cascade_summary:
         print(
             f"  Cascade funnel: escalated={cascade_summary['escalated']}/{cascade_summary['stage1_total']} | "
             f"overturned_fp={cascade_summary['overturned_fp']} | caught_gray_fn={cascade_summary['caught_gray_fn']} | "
-            f"disagreements={cascade_summary['disagreements']}"
+            f"disagreements={cascade_summary['disagreements']} | error_fallback={cascade_summary['error_fallback']}"
         )
     print(
         "  Buckets: "
@@ -2617,12 +2702,14 @@ def run_demo_mode(args: argparse.Namespace) -> int:
     cascade_summary = summarize_cascade_audits(results)
     calibration_estimate = None
     if calibration_data is not None:
+        cur_demo_mode = "layer1_only" if args.skip_judge else ("two_stage_cascade" if meta["verifier_model"] else "single_judge")
         calibration_estimate = calibrate_issue_rate(
             raw_rate_pct=weighted_estimate["weighted_issue_rate_pct"],
             calibration_data=calibration_data,
             current_judge_model=meta["stage1_model"],
             current_verifier_model=meta["verifier_model"],
             current_taxonomy_version=meta["taxonomy_version"],
+            current_mode=cur_demo_mode,
             max_age_days=args.calibration_max_age_days,
         )
 
@@ -2686,6 +2773,22 @@ def run_demo_mode(args: argparse.Namespace) -> int:
         f"(explicit={window_overview['real_user_explicit_issues']}/{window_overview['real_user_explicit_rate_pct']}%) | "
         f"weighted_issue_rate={weighted_estimate['weighted_issue_rate_pct']}% (coverage={weighted_estimate['coverage_pct']}%)"
     )
+    if calibration_estimate:
+        if calibration_estimate.get("status") == "ok":
+            print(
+                f"  Calibrated true rate: {calibration_estimate['calibrated_rate_pct']}% "
+                f"(raw={calibration_estimate['raw_rate_pct']}%, stale={calibration_estimate['is_stale']})"
+            )
+            if calibration_estimate.get("drift_warnings"):
+                print(f"  WARN Calibration drift: {'; '.join(calibration_estimate['drift_warnings'])}", file=sys.stderr)
+        else:
+            print(f"  WARN Calibration not applied: {calibration_estimate.get('reason', 'uncalibratable')}", file=sys.stderr)
+    if cascade_summary:
+        print(
+            f"  Cascade funnel: escalated={cascade_summary['escalated']}/{cascade_summary['stage1_total']} | "
+            f"overturned_fp={cascade_summary['overturned_fp']} | caught_gray_fn={cascade_summary['caught_gray_fn']} | "
+            f"disagreements={cascade_summary['disagreements']} | error_fallback={cascade_summary['error_fallback']}"
+        )
     print(
         "  Buckets: "
         + " | ".join(

@@ -61,6 +61,12 @@ def evaluate_case(
         ran_judge = True
         if isinstance(judge, rca.CascadeJudge):
             l2, audit = judge.judge_trace_with_audit(taxonomy, digest, l1, profile=profile)
+            if audit and audit.get("outcome") == "stage2_error_fallback":
+                print(
+                    f"  WARN [{case['case_id']}] Stage-2 verifier failed (fallback to Stage-1): "
+                    f"{audit.get('stage2_error', '')}",
+                    file=sys.stderr,
+                )
         else:
             l2 = judge.judge_trace(taxonomy, digest, l1, profile=profile)
 
@@ -103,6 +109,7 @@ def evaluate_case(
         "got_primary": got_primary,
         "got_categories": sorted(got_cats),
         "got_causal_chain": res.get("causal_chain", ""),
+        "stage2_fallback": bool(audit and audit.get("outcome") == "stage2_error_fallback"),
     }
 
 
@@ -196,10 +203,12 @@ def main(argv: list[str] | None = None) -> int:
     passed = sum(1 for o in outcomes if o["passed"])
     pos_cases = [o for o in outcomes if o["expected_has_issue"] is True]
     neg_cases = [o for o in outcomes if o["expected_has_issue"] is False]
-    tp = sum(1 for o in pos_cases if o["passed"])
-    tn = sum(1 for o in neg_cases if o["passed"])
-    tpr = (tp / len(pos_cases)) if pos_cases else 0.0
-    tnr = (tn / len(neg_cases)) if neg_cases else 0.0
+    # Binary detection metrics for Rogan-Gladen calibration (strictly based on got_has_issue, not category string match)
+    tp_bin = sum(1 for o in pos_cases if o["got_has_issue"] is True)
+    tn_bin = sum(1 for o in neg_cases if o["got_has_issue"] is False)
+    tpr = (tp_bin / len(pos_cases)) if pos_cases else 0.0
+    tnr = (tn_bin / len(neg_cases)) if neg_cases else 0.0
+    stage2_fallbacks = sum(1 for o in outcomes if o.get("stage2_fallback"))
 
     for o in outcomes:
         mark = "PASS" if o["passed"] else "FAIL"
@@ -213,16 +222,27 @@ def main(argv: list[str] | None = None) -> int:
             if o["got_causal_chain"]:
                 print(f"         ↳ 裁判理由: {o['got_causal_chain'][:160]}")
 
-    tpr_str = f"{tp}/{len(pos_cases)} ({tpr*100:.1f}%)" if pos_cases else "N/A"
-    tnr_str = f"{tn}/{len(neg_cases)} ({tnr*100:.1f}%)" if neg_cases else "N/A"
+    tpr_str = f"{tp_bin}/{len(pos_cases)} ({tpr*100:.1f}%)" if pos_cases else "N/A"
+    tnr_str = f"{tn_bin}/{len(neg_cases)} ({tnr*100:.1f}%)" if neg_cases else "N/A"
     print("-" * 92)
     print(
         f"总通过: {passed}/{total} ({passed/total*100:.1f}%) | "
-        f"正例检出率 TPR(防漏报): {tpr_str} | "
-        f"负例通过率 TNR(防误报): {tnr_str} | 总耗时: {time.time()-t0:.1f}s"
+        f"二元正例检出率 TPR(防漏报): {tpr_str} | "
+        f"二元负例通过率 TNR(防误报): {tnr_str} | 总耗时: {time.time()-t0:.1f}s"
     )
+    if stage2_fallbacks > 0:
+        print(f"WARN: 二级复核裁判异常回退 {stage2_fallbacks} 次，结果已退化为单级裁判。", file=sys.stderr)
 
     if args.save_calibration:
+        if args.case:
+            print("ERROR: 禁止使用 --case 子集过滤结果保存校准参数（请跑全量考卷再 --save-calibration）", file=sys.stderr)
+            return 2
+        if not pos_cases or not neg_cases:
+            print("ERROR: 考卷缺少正例或负例，无法计算有效 TPR/TNR 校准参数", file=sys.stderr)
+            return 2
+        if stage2_fallbacks > 0:
+            print("ERROR: 二级复核裁判存在异常回退，拒绝写入失真的 two_stage_cascade 校准参数", file=sys.stderr)
+            return 2
         cal_payload = {
             "schema_version": "v1",
             "calibrated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -233,8 +253,8 @@ def main(argv: list[str] | None = None) -> int:
             "verifier_model": verifier_model,
             "pos_count": len(pos_cases),
             "neg_count": len(neg_cases),
-            "tp": tp,
-            "tn": tn,
+            "tp": tp_bin,
+            "tn": tn_bin,
             "tpr": round(tpr, 4),
             "tnr": round(tnr, 4),
         }
@@ -242,7 +262,7 @@ def main(argv: list[str] | None = None) -> int:
         args.save_calibration.write_text(json.dumps(cal_payload, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"校准参数已写入: {args.save_calibration}")
 
-    return 0 if passed == total else 1
+    return 0 if (passed == total and stage2_fallbacks == 0) else 1
 
 
 if __name__ == "__main__":

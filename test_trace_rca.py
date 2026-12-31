@@ -631,6 +631,168 @@ class TestTraceRCA(unittest.TestCase):
             ])
             self.assertNotEqual(rc_reject, 0)
 
+    def test_p1_1_draft_span_id_pseudonymization_preserves_layer1_root_match(self):
+        orig_digest = {
+            "trace_id": "trace_real_abc999",
+            "root_id": "obs_real_root_999",
+            "root_name": "POST /api/chat",
+            "user_id": "usr_8f3a9c21",
+            "session_id": "sess_xyz_777",
+            "start_time": "2026-12-31T01:00:00Z",
+            "latency_s": 2.1,
+            "outcome": "ok",
+            "status_message": "",
+            "question": "Check account usr_8f3a9c21",
+            "final_output": "All good.",
+            "llm_context": [{"role": "user", "content": "session=sess_xyz_777 user=usr_8f3a9c21"}],
+            "spans": [
+                {"id": "obs_real_root_999", "type": "SPAN", "name": "POST /api/chat", "level": "ERROR", "latency_s": 2.1, "input": "usr_8f3a9c21", "output": "ok"},
+                {"id": "obs_real_tool_888", "type": "TOOL", "name": "get_profile", "level": "DEFAULT", "latency_s": 0.3, "input": '{"uid":"usr_8f3a9c21"}', "output": "ok"},
+            ],
+        }
+        results = [{
+            "trace_id": "trace_real_abc999",
+            "sampling_bucket": "T3_PAGE_BASELINE",
+            "has_issue": False,
+            "severity": "NONE",
+            "primary_category": "OK",
+            "issues": [],
+        }]
+        pack = trace_rca.build_golden_draft_pack(results, {"trace_real_abc999": orig_digest}, max_cases=5)
+        raw_dump = json.dumps(pack, ensure_ascii=False)
+        for leak in ("trace_real_abc999", "obs_real_root_999", "obs_real_tool_888", "usr_8f3a9c21", "sess_xyz_777"):
+            self.assertNotIn(leak, raw_dump)
+        draft_digest = pack["cases"][0]["digest"]
+        self.assertEqual(draft_digest["spans"][0]["id"], draft_digest["root_id"])
+        # Layer 1 must treat root consistently (must NOT misclassify root POST /api/chat as tool error)
+        self.assertEqual(
+            trace_rca.run_layer1_rules(orig_digest),
+            trace_rca.run_layer1_rules(draft_digest),
+        )
+
+    def test_p1_2_secret_redaction_covers_mainstream_key_formats(self):
+        secrets = [
+            "sk-lf-12345678-1234-1234-1234-1234567890ab",
+            "pk-lf-abcdef12-3456-7890-abcd-ef1234567890",
+            "sk-ant-api03-abcdef1234567890_XYZ-12345678",
+            "sk-proj-abc123456_def789012345_tail999",
+            "AKIAIOSFODNN7EXAMPLE",
+            "ghp_1234567890abcdefghij1234567890",
+            "Bearer eyJhbGciOiJIUzI1NiJ9.payload123.sig456",
+        ]
+        sample = " | ".join(secrets)
+        redacted = trace_rca.redact_sensitive_text(sample)
+        for sec in secrets:
+            self.assertNotIn(sec, redacted)
+        self.assertNotIn("tail999", redacted)
+        self.assertNotIn("1234567890ab", redacted)
+
+    def test_p1_3_p1_5_p2_2_report_banners_and_skip_judge_mode_drift(self):
+        cal_judge = {
+            "mode": "single_judge",
+            "tpr": 0.90,
+            "tnr": 0.90,
+            "pos_count": 50,
+            "neg_count": 50,
+            "judge_model": "gpt-4o-mini",
+            "verifier_model": "",
+            "taxonomy_version": "v1.5",
+            "calibrated_at": "2026-12-30T00:00:00Z",
+        }
+        # Applying judge-mode calibration to --skip-judge MUST trigger drift warning
+        res_skip = trace_rca.calibrate_issue_rate(
+            raw_rate_pct=11.6,
+            calibration_data=cal_judge,
+            current_judge_model="SKIP",
+            current_verifier_model="",
+            current_taxonomy_version="v1.5",
+            current_mode="layer1_only",
+            now_utc=trace_rca.datetime(2026, 12, 31, 0, 0, tzinfo=trace_rca.timezone.utc),
+        )
+        self.assertTrue(res_skip["is_stale"])
+        self.assertTrue(any("运行模式不一致" in w for w in res_skip["drift_warnings"]))
+        self.assertTrue(any("裁判模型已变更" in w for w in res_skip["drift_warnings"]))
+
+        # Uncalibratable & Stage-2 error_fallback MUST render visibly in HTML
+        taxonomy = json.loads((Path(__file__).parent / "taxonomy.example.json").read_text(encoding="utf-8"))
+        uncal = trace_rca.calibrate_issue_rate(
+            10.0, {**cal_judge, "tpr": 0.5, "tnr": 0.5}, "gpt-4o-mini", "", "v1.5"
+        )
+        html_out = trace_rca.render_html_report(
+            [],
+            taxonomy,
+            {"report_date": "2026-12-31", "env": "prod", "hours": 24, "judge_model": "gpt-4o-mini -> claude-sonnet-4-5"},
+            calibration_estimate=uncal,
+            cascade_summary={
+                "enabled": True, "stage1_model": "gpt-4o-mini", "stage2_model": "claude-sonnet-4-5",
+                "stage1_family": "openai", "stage2_family": "anthropic", "same_family_warning": False,
+                "stage1_total": 10, "escalated": 3, "overturned_fp": 0, "caught_gray_fn": 0,
+                "disagreements": 0, "error_fallback": 2,
+            },
+        )
+        self.assertIn("二级复核裁判异常降级", html_out)
+        self.assertIn("统计校准未生效", html_out)
+
+    def test_p1_4_p2_1_p2_2_golden_eval_binary_tpr_and_subset_guard(self):
+        import tempfile
+
+        golden_doc = {
+            "version": "v-test",
+            "cases": [
+                {
+                    "case_id": "POS_JUDGE_ONLY",
+                    "polarity": "positive",
+                    "check_layer": "judge",
+                    "expected": {"has_issue": True, "primary_category": "DATA_HALLUCINATION", "must_include_categories": [], "forbidden_categories": []},
+                    "digest": {
+                        "trace_id": "t1", "root_id": "r1", "root_name": "chat", "user_id": "u1", "session_id": "s1",
+                        "start_time": "2026-12-31T01:00:00Z", "latency_s": 1.5, "outcome": "ok", "status_message": "",
+                        "question": "q", "final_output": "looks normal to layer1", "spans": [],
+                    },
+                },
+                {
+                    "case_id": "NEG_HEALTHY",
+                    "polarity": "negative",
+                    "check_layer": "both",
+                    "expected": {"has_issue": False, "primary_category": "OK", "must_include_categories": [], "forbidden_categories": []},
+                    "digest": {
+                        "trace_id": "t2", "root_id": "r2", "root_name": "chat", "user_id": "u2", "session_id": "s2",
+                        "start_time": "2026-12-31T02:00:00Z", "latency_s": 1.5, "outcome": "ok", "status_message": "",
+                        "question": "q", "final_output": "all fine", "spans": [],
+                    },
+                },
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            g_path = tmp / "g.json"
+            cal_path = tmp / "cal.json"
+            g_path.write_text(json.dumps(golden_doc, ensure_ascii=False), encoding="utf-8")
+
+            # Layer1-only cannot catch POS_JUDGE_ONLY -> binary TPR MUST be 0.0 (not inflated to 1.0!)
+            rc = golden_eval.main([
+                "--golden", str(g_path),
+                "--taxonomy", str(Path(__file__).parent / "taxonomy.example.json"),
+                "--layer1-only",
+                "--save-calibration", str(cal_path),
+            ])
+            self.assertEqual(rc, 0)
+            cal = json.loads(cal_path.read_text(encoding="utf-8"))
+            self.assertEqual(cal["tpr"], 0.0)
+            self.assertEqual(cal["tnr"], 1.0)
+
+            # Subset --case + --save-calibration MUST be refused
+            cal_sub = tmp / "cal_sub.json"
+            rc_sub = golden_eval.main([
+                "--golden", str(g_path),
+                "--taxonomy", str(Path(__file__).parent / "taxonomy.example.json"),
+                "--layer1-only",
+                "--case", "POS_JUDGE_ONLY",
+                "--save-calibration", str(cal_sub),
+            ])
+            self.assertNotEqual(rc_sub, 0)
+            self.assertFalse(cal_sub.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
