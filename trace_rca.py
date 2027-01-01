@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-agent-trace-rca (V1.5): Generic Automated Root Cause Attribution (RCA) for AI Agent Traces on Langfuse v4.
+agent-trace-rca (V2.1.1): Generic Automated Root Cause Attribution (RCA) for AI Agent Traces on Langfuse v4.
 
 Four-stage funnel architecture (zero external dependencies, Python 3.10+ stdlib only):
   0. Layer 0 (Full-Window Scan & Stratified High-Value Sampling, 0 Token):
@@ -41,7 +41,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-SCRIPT_VERSION = "V2.1.0"
+SCRIPT_VERSION = "V2.1.1"
 DEFAULT_TAXONOMY_PATH = Path(__file__).resolve().parent / "taxonomy.example.json"
 DEFAULT_DEMO_PATH = Path(__file__).resolve().parent / "demo_traces.example.json"
 DEFAULT_PROFILE_EXAMPLE_PATH = Path(__file__).resolve().parent / "profile.example.json"
@@ -113,10 +113,56 @@ def load_env_file(path: Path) -> dict[str, str]:
     return env
 
 
+def validate_profile(profile: Any) -> dict[str, Any]:
+    """Validate profile schema eagerly so misconfigurations fail fast at load time."""
+    if not isinstance(profile, dict):
+        raise ValueError(f"Profile root must be a JSON object, got {type(profile).__name__}")
+    str_list_fields = (
+        "root_names",
+        "synthetic_users",
+        "synthetic_prefixes",
+        "synthetic_substrings",
+        "special_root_keywords",
+        "baseline_page_names",
+        "context_preview_prefixes",
+        "domain_rules",
+    )
+    for field in str_list_fields:
+        if field in profile and profile[field] is not None:
+            _validate_str_list(profile[field], field)
+    if "baseline_reserve_ratio" in profile and profile["baseline_reserve_ratio"] is not None:
+        raw_ratio = profile["baseline_reserve_ratio"]
+        if not isinstance(raw_ratio, (int, float)) or isinstance(raw_ratio, bool) or not (0.0 <= float(raw_ratio) <= 0.8):
+            raise ValueError("Profile field 'baseline_reserve_ratio' must be a number in [0.0, 0.8]")
+    if "output_regex_rules" in profile and profile["output_regex_rules"] is not None:
+        rules = profile["output_regex_rules"]
+        if not isinstance(rules, list) or any(not isinstance(r, dict) for r in rules):
+            raise ValueError("Profile field 'output_regex_rules' must be a list of rule objects")
+        for idx, rule in enumerate(rules):
+            flags = re.IGNORECASE if rule.get("ignore_case", True) else 0
+            pats = rule.get("patterns")
+            if pats is not None:
+                pat_list = _validate_str_list(pats, f"output_regex_rules[{idx}].patterns")
+                for p in pat_list:
+                    try:
+                        re.compile(p, flags)
+                    except re.error as exc:
+                        raise ValueError(f"Invalid regex in output_regex_rules[{idx}].patterns ({p!r}): {exc}") from exc
+            excl = rule.get("exclude_before_regex")
+            if excl is not None:
+                if not isinstance(excl, str):
+                    raise ValueError(f"Profile field 'output_regex_rules[{idx}].exclude_before_regex' must be a string")
+                try:
+                    re.compile(excl, flags)
+                except re.error as exc:
+                    raise ValueError(f"Invalid regex in output_regex_rules[{idx}].exclude_before_regex ({excl!r}): {exc}") from exc
+    return profile
+
+
 def load_profile(path: Path | None) -> dict[str, Any]:
     if not path or not path.exists():
         return {}
-    return json.loads(path.read_text(encoding="utf-8"))
+    return validate_profile(json.loads(path.read_text(encoding="utf-8")))
 
 
 def truncate_text(val: Any, limit: int = 800) -> str:
@@ -818,7 +864,12 @@ def sample_high_value_roots(
     explicit_breakdown = Counter()
     for p in real_explicit_all:
         for reason in p["explicit_reasons"]:
-            tag = reason.split()[0] if reason.startswith(("等待", "高延迟")) else reason
+            if reason.startswith(("等待", "客户端取消")):
+                tag = "客户端取消"
+            elif reason.startswith("高延迟"):
+                tag = "高延迟"
+            else:
+                tag = reason
             explicit_breakdown[tag] += 1
 
     pool_t0: list[dict[str, Any]] = []

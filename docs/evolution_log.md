@@ -7,6 +7,13 @@
 
 ## 演进记录
 
+### 2027-01-01 · V2.1.1（大盘显性取消标签修正 + Profile 加载期提前校验）
+- **核心引擎局部修复（100% 业务无关、零外部依赖）**：
+  1. **修复全量大盘显性异常标签截断**：`sample_high_value_roots()` 聚合 `real_user_explicit_breakdown` 时，原逻辑对 `"等待 Xs 取消"` 简单按空格取首词导致报表输出 `"等待"`；现统一映射为语义清晰的 `"客户端取消"`，单条轨迹的详细原因文案保持不变；
+  2. **Profile 加载期提前校验（Fail-Fast）**：新增 `validate_profile()` 并在 `load_profile()` 读入 JSON 时一次性校验顶层对象、`synthetic_*` / `root_names` / `domain_rules` 等字符串列表、`baseline_reserve_ratio` 合法区间（`[0.0, 0.8]`）以及 `output_regex_rules` 中每条正则表达式的可编译性，避免配置错误延迟到中途扫描才暴露；
+  3. **修正文件头版本注释**：将 `trace_rca.py` 顶部 docstring 与 `SCRIPT_VERSION` 统一同步至 `V2.1.1`。
+- **可复现验证**：新增 2 项单元测试（`test_explicit_breakdown_maps_cancel_label_cleanly`、`test_load_profile_validates_schema_eagerly`），全量 **29 项单元测试**（0.014s）含离线 `--demo` 端到端与示例黄金考卷（2/2）100% 通过。
+
 ### 2026-12-31 · V2.1.0（两级多标签问题簇 + 关键路径瓶颈归因 + 独立用户数排序 + 孤例隔离 + 可选轻量轴向归约）
 - **核心架构升级（100% 业务无关、零外部依赖，对标 Transluce Docent / Anthropic Clio / Braintrust / Hamel Axial Coding）**：
   1. **高延迟归因关键路径自耗时下钻**：`build_trace_digest()` 保留节点 `parent_id` 拓扑（同步纳入草稿匿名映射），`run_layer1_rules()` 的 `_pick_critical_path_bottleneck()` 优先沿父子关键路径下钻，仅在最慢子节点耗时超过父节点自耗时（兼容串行与并发子节点）时继续下钻，彻底避免“慢工具下面挂 0 秒 EVENT / 短子请求被误归到无关快节点”的陷阱；无 `parent_id` 时仅跳过 `AGENT`/`CHAIN`/`WORKFLOW`/`GRAPH` 外壳，兼容旧版 Langfuse `SPAN` 工具与 OpenInference `LLM`；

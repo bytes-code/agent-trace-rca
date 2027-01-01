@@ -1180,6 +1180,69 @@ class TestTraceRCA(unittest.TestCase):
         self.assertNotIn("987654", sent_item["span_name"])
         self.assertIn("[REDACTED_NUM]", sent_item["span_name"])
 
+    def test_explicit_breakdown_maps_cancel_label_cleanly(self):
+        roots = [
+            {
+                "id": "r_cancel",
+                "traceId": "t_cancel",
+                "name": "chat",
+                "userId": "u1",
+                "sessionId": "s1",
+                "startTime": "2026-12-31T08:00:00Z",
+                "latency": 2.7,
+                "level": "DEFAULT",
+                "metadata": {"outcome": "canceled"},
+                "input": {"question": "hi"},
+                "output": "",
+            },
+            {
+                "id": "r_slow",
+                "traceId": "t_slow",
+                "name": "chat",
+                "userId": "u2",
+                "sessionId": "s2",
+                "startTime": "2026-12-31T08:05:00Z",
+                "latency": 10.2,
+                "level": "DEFAULT",
+                "input": {"question": "why"},
+                "output": {"outcome": "ok", "answer": "all good"},
+            },
+        ]
+        _, _, overview = trace_rca.sample_high_value_roots(roots, limit=10)
+        breakdown = overview["real_user_explicit_breakdown"]
+        self.assertEqual(breakdown.get("客户端取消"), 1)
+        self.assertEqual(breakdown.get("高延迟"), 1)
+        self.assertNotIn("等待", breakdown)
+
+    def test_load_profile_validates_schema_eagerly(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bad_sub = Path(tmpdir) / "bad_sub.json"
+            bad_sub.write_text(json.dumps({"synthetic_substrings": "-smoke"}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                trace_rca.load_profile(bad_sub)
+
+            bad_regex = Path(tmpdir) / "bad_regex.json"
+            bad_regex.write_text(
+                json.dumps({"output_regex_rules": [{"id": "r1", "patterns": ["[unclosed"]}]}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                trace_rca.load_profile(bad_regex)
+
+            bad_ratio = Path(tmpdir) / "bad_ratio.json"
+            bad_ratio.write_text(json.dumps({"baseline_reserve_ratio": 0.95}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                trace_rca.load_profile(bad_ratio)
+
+            ok_path = Path(tmpdir) / "ok.json"
+            ok_path.write_text(
+                json.dumps({"synthetic_substrings": [], "baseline_reserve_ratio": 0.2}),
+                encoding="utf-8",
+            )
+            loaded = trace_rca.load_profile(ok_path)
+            self.assertEqual(loaded["synthetic_substrings"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
